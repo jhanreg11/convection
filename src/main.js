@@ -1,4 +1,6 @@
 const canvas = document.querySelector('canvas');
+// Benchmark hooks: ?width=4096&seed=1&instant&rayleigh=6.5&prandtl=1.5&speed=0.01
+const urlParams = new URLSearchParams(location.search);
 const status = document.querySelector('#status');
 
 if (!window.isSecureContext) {
@@ -18,18 +20,28 @@ const canTime = adapter.features.has('timestamp-query');
 const workgroupBytes = adapter.limits.maxComputeWorkgroupStorageSize;
 const device = await adapter.requestDevice({
   requiredFeatures: canTime ? ['timestamp-query'] : [],
-  requiredLimits: { maxComputeWorkgroupStorageSize: workgroupBytes },
+  requiredLimits: {
+    maxComputeWorkgroupStorageSize: workgroupBytes,
+    // The spectrum buffer is 16 bytes per cell: 128 MiB at 4096x2048.
+    maxStorageBufferBindingSize: Math.min(adapter.limits.maxStorageBufferBindingSize, 256 * 2 ** 20),
+    maxBufferSize: Math.min(adapter.limits.maxBufferSize, 256 * 2 ** 20),
+  },
 });
 // The FFT needs a power-of-two width, and a whole row (12 * W bytes) must fit in workgroup memory.
-const maxW = Math.min(2048, 2 ** Math.floor(Math.log2(workgroupBytes / 12)));
-const W = 2 ** Math.max(6, Math.floor(Math.log2(Math.min(maxW, canvas.clientWidth * devicePixelRatio))));
+const maxW = Math.min(urlParams.has('width') ? 4096 : 2048, 2 ** Math.floor(Math.log2(workgroupBytes / 12)));
+const W = 2 ** Math.max(6, Math.floor(Math.log2(Math.min(maxW, +urlParams.get('width') || canvas.clientWidth * devicePixelRatio))));
 const H = W / 2;
 const N = W * H;
 canvas.width = W;
 canvas.height = H;
 const ctx = canvas.getContext('webgpu');
 const format = navigator.gpu.getPreferredCanvasFormat();
-ctx.configure({ device, format });
+// Headless Chrome cannot present a WebGPU canvas on this GPU, so ?offscreen renders to a texture and caps frames in flight like a swapchain.
+const offscreen = urlParams.has('offscreen');
+if (!offscreen) ctx.configure({ device, format });
+const offscreenTarget = offscreen ? device.createTexture({ size: [W, H], format, usage: GPUTextureUsage.RENDER_ATTACHMENT }) : null;
+const framesInFlight = [];
+const frameStamps = [];
 
 const [simCode, renderCode] = await Promise.all([
   fetch(new URL('./sim.wgsl', import.meta.url)).then((r) => r.text()),
@@ -136,11 +148,22 @@ let gpuFrames = 0;
 let timingBusy = false;
 let frameCount = 0;
 
+let seedState = +urlParams.get('seed') || 0;
+let simTime = 0;
 function reset() {
-  phases = [...Array(5)].map(() => Math.random() * 2 * Math.PI);
-  noiseSeed = Math.floor(Math.random() * 1e6);
+  // Mulberry32 when a seed is given, so benchmark runs start from the same state.
+  const random = () => {
+    if (!seedState) return Math.random();
+    seedState = (seedState + 0x6d2b79f5) | 0;
+    let t = Math.imul(seedState ^ (seedState >>> 15), 1 | seedState);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+  phases = [...Array(5)].map(() => random() * 2 * Math.PI);
+  noiseSeed = Math.floor(random() * 1e6);
   noisePending = true;
-  introStart = performance.now();
+  simTime = 0;
+  introStart = performance.now() - (urlParams.has('instant') ? INTRO_MS : 0);
   introDone = false;
   introFrames = 0;
   device.queue.writeBuffer(velX, 0, new Float32Array(N));
@@ -153,6 +176,7 @@ const controls = Object.fromEntries(
     const out = document.querySelector(`output[for=${el.id}]`);
     const show = () => (out.textContent = 'log' in el.dataset ? (10 ** el.value).toPrecision(2) : el.value);
     el.addEventListener('input', show);
+    if (urlParams.has(el.id)) el.value = urlParams.get(el.id);
     show();
     return [el.id, el];
   }),
@@ -175,7 +199,7 @@ const fpsEl = document.querySelector('#fps');
 let fpsFrames = 0;
 let fpsStart = performance.now();
 
-function frame(now) {
+async function frame(now) {
   const ra = 10 ** controls.rayleigh.value;
   const pr = 10 ** controls.prandtl.value;
   const steps = Math.max(1, Math.round((controls.speed.value * cells) / CFL));
@@ -196,7 +220,7 @@ function frame(now) {
 
   const intro = Math.min(1, Math.max(0, (now - introStart) / INTRO_MS));
   if (!introDone) introFrames++;
-  const msPerFrame = introFrames ? (now - introStart) / introFrames : 1000 / 60;
+  const msPerFrame = introFrames && !urlParams.has('instant') ? (now - introStart) / introFrames : 1000 / 60;
 
   new Uint32Array(params, 0, 2).set([W, H]);
   // Ease in only (ramp = t^2), so the boundary is still moving at the end and the physics carries that motion on.
@@ -249,6 +273,7 @@ function frame(now) {
     introDone = intro >= 1;
   }
   for (let step = 0; !paused && introDone && step < steps; step++) {
+    simTime += CFL / cells;
     const advectPass = computePass('advect');
     advectPass.setBindGroup(0, advectGroup);
     advectPass.setPipeline(advect);
@@ -268,7 +293,7 @@ function frame(now) {
   openPass?.end();
 
   const rpass = enc.beginRenderPass({
-    colorAttachments: [{ view: ctx.getCurrentTexture().createView(), loadOp: 'clear', storeOp: 'store', clearValue: [0, 0, 0, 1] }],
+    colorAttachments: [{ view: (offscreen ? offscreenTarget : ctx.getCurrentTexture()).createView(), loadOp: 'clear', storeOp: 'store', clearValue: [0, 0, 0, 1] }],
     timestampWrites: timestampWrites('render'),
   });
   rpass.setPipeline(renderPipeline);
@@ -280,6 +305,11 @@ function frame(now) {
     enc.copyBufferToBuffer(resolveBuf, 0, readBuf, 0, passNames.length * 16);
   }
   device.queue.submit([enc.finish()]);
+  if (offscreen) {
+    framesInFlight.push(device.queue.onSubmittedWorkDone());
+    if (framesInFlight.length > 2) await framesInFlight.shift();
+  }
+  frameStamps.push(performance.now());
   if (passNames.length) {
     timingBusy = true;
     readBuf.mapAsync(GPUMapMode.READ, 0, passNames.length * 16).then(() => {
@@ -293,3 +323,32 @@ function frame(now) {
   requestAnimationFrame(frame);
 }
 requestAnimationFrame(frame);
+
+// Read-only interface for analysis/evaluate.py; velocity is reported on the grid where it lives.
+window.__sim = {
+  W,
+  H,
+  get simTime() {
+    return simTime;
+  },
+  // Time at which each frame finished submitting (after waiting for the GPU in offscreen mode).
+  frameStamps,
+  async readFields() {
+    const staging = [temp, velX, velY].map((source) => {
+      const copy = device.createBuffer({ size: source.size, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST });
+      const enc = device.createCommandEncoder();
+      enc.copyBufferToBuffer(source, 0, copy, 0, source.size);
+      device.queue.submit([enc.finish()]);
+      return copy;
+    });
+    const [temperature, velocityX, velocityY] = await Promise.all(
+      staging.map(async (copy) => {
+        await copy.mapAsync(GPUMapMode.READ);
+        const values = new Float32Array(copy.getMappedRange().slice(0));
+        copy.destroy();
+        return values;
+      }),
+    );
+    return { temperature, velocityX, velocityY, velocityWidth: W, velocityHeight: H };
+  },
+};

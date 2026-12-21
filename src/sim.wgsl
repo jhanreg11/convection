@@ -207,7 +207,7 @@ var<workgroup> pb: array<f32, LINE / 2u>;
 var<workgroup> pc: array<f32, LINE / 2u>;
 var<workgroup> pd: array<vec2f, LINE / 2u>;
 
-// One workgroup per x-frequency: exact tridiagonal solve along y by parallel cyclic reduction (up to 4 rows per thread).
+// One workgroup per x-frequency: exact tridiagonal solve along y by parallel cyclic reduction (up to 8 rows per thread).
 @compute @workgroup_size(256)
 fn solveColumns(@builtin(workgroup_id) wid: vec3u, @builtin(local_invocation_index) li: u32) {
   let kind = S.baseKind + wid.y;
@@ -240,11 +240,11 @@ fn solveColumns(@builtin(workgroup_id) wid: vec3u, @builtin(local_invocation_ind
   }
   workgroupBarrier();
   for (var dist = 1u; dist < n; dist *= 2u) {
-    var na: array<f32, 4>;
-    var nb: array<f32, 4>;
-    var nc: array<f32, 4>;
-    var nd: array<vec2f, 4>;
-    for (var r = 0u; r < 4u; r++) {
+    var na: array<f32, 8>;
+    var nb: array<f32, 8>;
+    var nc: array<f32, 8>;
+    var nd: array<vec2f, 8>;
+    for (var r = 0u; r < 8u; r++) {
       let j = li + r * 256u;
       if (j >= n) { break; }
       na[r] = 0.0;
@@ -265,7 +265,7 @@ fn solveColumns(@builtin(workgroup_id) wid: vec3u, @builtin(local_invocation_ind
       }
     }
     workgroupBarrier();
-    for (var r = 0u; r < 4u; r++) {
+    for (var r = 0u; r < 8u; r++) {
       let j = li + r * 256u;
       if (j >= n) { break; }
       pa[j] = na[r];

@@ -1,0 +1,9 @@
+waiting for GPU lock /home/jacob-hanson-regalado/Desktop/convection/.gpu_benchmark.lock
+127.0.0.1 - - [21/Dec/2026 12:33:42] "GET /index.html?width=4096&seed=1&instant&offscreen&rayleigh=6.5&prandtl=1.5&speed=0.01 HTTP/1.1" 200 -
+127.0.0.1 - - [21/Dec/2026 12:33:42] "GET /src/main.js HTTP/1.1" 200 -
+127.0.0.1 - - [21/Dec/2026 12:33:42] code 404, message File not found
+127.0.0.1 - - [21/Dec/2026 12:33:42] "GET /favicon.ico HTTP/1.1" 404 -
+127.0.0.1 - - [21/Dec/2026 12:33:42] "GET /src/sim.wgsl HTTP/1.1" 200 -
+127.0.0.1 - - [21/Dec/2026 12:33:42] "GET /src/render.wgsl HTTP/1.1" 200 -
+{"width": 4096, "height": 2048, "framesPerSecond": 60.00245243873636, "frameTimeP90Milliseconds": 16.70000000001164, "frameTimeMaxMilliseconds": 16.800000000017462, "measuredFrames": 7291, "simTimePerFrame": 0.0008230205100596287, "nusselt": 16.57097155573408, "plumeWavenumber": 5.151964943598356, "fineScaleFraction": 6.299682372217563e-13, "octaveVarianceShare": [0.30564683003388193, 0.2695756785663148, 0.23598462270822237, 0.14447827538089467, 0.04268733211767323, 0.0016261438092251487, 1.1173819423730924e-06, 2.4310095374462077e-12, 2.7286183620995984e-13, 1.5369469084850518e-13, 2.0349993148460807e-13, 3.4456449205682594e-17], "temperatureMin": 0, "temperatureMax": 1, "nanCount": 0, "divergenceRatioMax": 3.0101846870490514e-07, "samples": 21, "seed": 1, "wallSeconds": 406.77888226509094}
+{"framesPerSecond": 60.00245243873636, "guardrailsOk": false, "guardrails": {"temperature_in_unit_range": true, "no_nan": true, "divergence_small": true, "simulation_speed_kept": false, "grid_is_requested_width": true}}
