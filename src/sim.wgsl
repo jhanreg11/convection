@@ -10,51 +10,35 @@ struct Params {
   phases: array<vec4f, 2>,
 };
 
-// Solves c0 * p - c1 * laplacian(p) = f on one multigrid level.
-struct Level {
+// Solves c0 * p - c1 * laplacian(p) = f with (c0, c1) = coef[kind]; kind 0 = pressure, 1 = temperature, 2 = velocity.
+// One dispatch row per kind, starting at baseKind, so temperature and velocity share their passes.
+struct Solve {
   w: u32,
   h: u32,
-  h2: f32,
-  c0: f32,
-  c1: f32,
-  fixedEdges: u32,
-  pair: u32,
+  baseKind: u32,
+  coef: array<vec4f, 3>,
 };
 
 @group(0) @binding(0) var<uniform> P: Params;
 @group(0) @binding(1) var<storage, read_write> velX: array<f32>;
 @group(0) @binding(2) var<storage, read_write> velY: array<f32>;
 @group(0) @binding(3) var<storage, read_write> temp: array<f32>;
-@group(0) @binding(4) var<storage, read_write> pres: array<f32>;
 @group(0) @binding(5) var<storage, read_write> rhsX: array<f32>;
 @group(0) @binding(6) var<storage, read_write> rhsY: array<f32>;
 @group(0) @binding(7) var<storage, read_write> rhsT: array<f32>;
 
-@group(0) @binding(10) var<uniform> L: Level;
-@group(0) @binding(11) var<storage, read_write> p: array<f32>;
-@group(0) @binding(12) var<storage, read_write> f: array<f32>;
-@group(0) @binding(13) var<storage, read_write> pc: array<f32>;
-@group(0) @binding(14) var<storage, read_write> fc: array<f32>;
-// Second component for the paired velocity solve; the pressure solve binds velX and velY here for the divergence.
-@group(0) @binding(15) var<storage, read_write> p2: array<f32>;
-@group(0) @binding(16) var<storage, read_write> f2: array<f32>;
-@group(0) @binding(17) var<storage, read_write> pc2: array<f32>;
-@group(0) @binding(18) var<storage, read_write> fc2: array<f32>;
+@group(0) @binding(20) var<uniform> S: Solve;
+@group(0) @binding(25) var<storage, read_write> spec: array<vec2f>;
 
 fn at(x: i32, y: i32, w: u32, h: u32) -> u32 {
   let wi = i32(w);
   return u32(((x % wi) + wi) % wi + clamp(y, 0, i32(h) - 1) * wi);
 }
 
-// Velocity is stored unprojected; the pressure gradient from the last solve is subtracted on read.
 fn velAt(x: i32, y: i32) -> vec2f {
   if (y <= 0 || y >= i32(P.h) - 1) { return vec2f(0.0); }
-  let grad = vec2f(
-    pres[at(x + 1, y, P.w, P.h)] - pres[at(x - 1, y, P.w, P.h)],
-    pres[at(x, y + 1, P.w, P.h)] - pres[at(x, y - 1, P.w, P.h)],
-  );
   let i = at(x, y, P.w, P.h);
-  return vec2f(velX[i], velY[i]) - 0.5 * grad;
+  return vec2f(velX[i], velY[i]);
 }
 
 fn sampleVel(q: vec2f) -> vec2f {
@@ -164,194 +148,199 @@ fn introFill(@builtin(global_invocation_id) g: vec3u) {
   velY[i] = select(speed * sin(s * y) * wave, 0.0, wall);
 }
 
-fn isFixed(y: i32) -> bool {
-  return L.fixedEdges != 0u && (y == 0 || y == i32(L.h) - 1);
-}
+const KIND_PRESSURE = 0u;
+const KIND_TEMPERATURE = 1u;
+const KIND_VELOCITY = 2u;
 
-const TILE = 16;
-const HALO = 5;
-const SPAN = 26;
-const CELLS = 676u;
-var<workgroup> tp: array<f32, 676>;
-var<workgroup> tq: array<f32, 676>;
-var<workgroup> tf: array<f32, 676>;
-var<workgroup> tg: array<f32, 676>;
+// Grid width, set at pipeline creation; workgroup memory is 12 * LINE bytes for the FFT and 10 * LINE for the column solve.
+override LINE: u32 = 1024u;
+var<workgroup> fftLine: array<vec2f, LINE>;
+var<workgroup> twiddle: array<vec2f, LINE / 2u>;
 
-const MODE_PLAIN = 0u;
-const MODE_INIT = 1u;
-const MODE_DIVERGENCE = 2u;
-const MODE_PROLONG = 3u;
-
-// Loads a 16x16 tile plus a 5-cell halo, runs 2 red-black Gauss-Seidel sweeps in workgroup memory
-// (4 half-sweeps, so the tile itself comes out exactly as a global sweep would), then writes it back.
-fn smoothTile(wid: vec3u, li: u32, mode: u32, restrictAfter: bool) {
-  let ox = i32(wid.x) * TILE - HALO;
-  let oy = i32(wid.y) * TILE - HALO;
-  let h = i32(L.h);
-  let pair = L.pair != 0u;
-  let cw = L.w / 2u;
-  let ch = L.h / 2u;
-
-  for (var c = li; c < CELLS; c += 256u) {
-    let gx = ox + i32(c % u32(SPAN));
-    let gy = oy + i32(c / u32(SPAN));
-    if (gy < 0 || gy >= h) { continue; }
-    let gi = at(gx, gy, L.w, L.h);
-    var fv = f[gi];
-    var gv = 0.0;
-    var pv = p[gi];
-    var qv = 0.0;
-    if (mode == MODE_DIVERGENCE) {
-      fv = 0.5 * (p2[at(gx + 1, gy, L.w, L.h)] - p2[at(gx - 1, gy, L.w, L.h)] + f2[at(gx, gy + 1, L.w, L.h)] - f2[at(gx, gy - 1, L.w, L.h)]);
+// One workgroup per row: radix-2 FFT along x in workgroup memory. Velocity goes through as one complex field u + iv.
+@compute @workgroup_size(256)
+fn fftRows(@builtin(workgroup_id) wid: vec3u, @builtin(local_invocation_index) li: u32) {
+  let kind = S.baseKind + wid.y;
+  let n = S.w;
+  let row = wid.x * n;
+  let y = i32(wid.x);
+  let shift = countLeadingZeros(n) + 1u;
+  for (var e = li; e < n; e += 256u) {
+    let x = i32(e);
+    let i = row + e;
+    var v = vec2f(0.0);
+    if (kind == KIND_PRESSURE) {
+      v.x = 0.5 * (velX[at(x + 1, y, S.w, S.h)] - velX[at(x - 1, y, S.w, S.h)] + velY[at(x, y + 1, S.w, S.h)] - velY[at(x, y - 1, S.w, S.h)]);
+    } else if (kind == KIND_TEMPERATURE) {
+      v.x = rhsT[i];
+    } else {
+      v = vec2f(rhsX[i], rhsY[i]);
     }
-    if (pair) {
-      gv = f2[gi];
-      qv = p2[gi];
-    }
-    if (mode == MODE_INIT) {
-      pv = fv;
-      qv = gv;
-    }
-    if (mode == MODE_PROLONG && !isFixed(gy)) {
-      let cpos = (vec2f(f32(gx), f32(gy)) + 0.5) * 0.5 - 0.5;
-      let b = floor(cpos);
-      let t = cpos - b;
-      let x0 = i32(b.x);
-      let y0 = i32(b.y);
-      let i00 = at(x0, y0, cw, ch);
-      let i10 = at(x0 + 1, y0, cw, ch);
-      let i01 = at(x0, y0 + 1, cw, ch);
-      let i11 = at(x0 + 1, y0 + 1, cw, ch);
-      pv += mix(mix(pc[i00], pc[i10], t.x), mix(pc[i01], pc[i11], t.x), t.y);
-      if (pair) { qv += mix(mix(pc2[i00], pc2[i10], t.x), mix(pc2[i01], pc2[i11], t.x), t.y); }
-    }
-    tp[c] = pv;
-    tq[c] = qv;
-    tf[c] = fv;
-    tg[c] = gv;
-  }
-  workgroupBarrier();
-
-  for (var sweep = 0; sweep < 4; sweep++) {
-    for (var c = li; c < CELLS; c += 256u) {
-      let lx = i32(c % u32(SPAN));
-      let ly = i32(c / u32(SPAN));
-      let gx = ox + lx;
-      let gy = oy + ly;
-      if (lx == 0 || lx == SPAN - 1 || ly == 0 || ly == SPAN - 1) { continue; }
-      if (gy < 0 || gy >= h || isFixed(gy) || ((gx + gy) & 1) != (sweep & 1)) { continue; }
-      var sp = tp[c - 1u] + tp[c + 1u];
-      var sq = tq[c - 1u] + tq[c + 1u];
-      var n = 2.0;
-      if (gy > 0) { sp += tp[c - u32(SPAN)]; sq += tq[c - u32(SPAN)]; n += 1.0; }
-      if (gy < h - 1) { sp += tp[c + u32(SPAN)]; sq += tq[c + u32(SPAN)]; n += 1.0; }
-      let denom = L.c0 + L.c1 * n / L.h2;
-      tp[c] = (tf[c] + L.c1 * sp / L.h2) / denom;
-      tq[c] = (tg[c] + L.c1 * sq / L.h2) / denom;
-    }
-    workgroupBarrier();
-  }
-
-  for (var c = li; c < CELLS; c += 256u) {
-    let lx = i32(c % u32(SPAN));
-    let ly = i32(c / u32(SPAN));
-    let gx = ox + lx;
-    let gy = oy + ly;
-    if (lx < HALO || lx >= HALO + TILE || ly < HALO || ly >= HALO + TILE || gx >= i32(L.w) || gy >= h) { continue; }
-    let gi = at(gx, gy, L.w, L.h);
-    p[gi] = tp[c];
-    if (mode == MODE_DIVERGENCE) { f[gi] = tf[c]; }
-    if (pair) { p2[gi] = tq[c]; }
-  }
-
-  if (restrictAfter && li < 64u) {
-    let ccx = wid.x * 8u + li % 8u;
-    let ccy = wid.y * 8u + li / 8u;
-    if (ccx < cw && ccy < ch) {
-      var r = 0.0;
-      var r2 = 0.0;
-      for (var k = 0u; k < 4u; k++) {
-        let lx = HALO + 2 * i32(li % 8u) + i32(k & 1u);
-        let ly = HALO + 2 * i32(li / 8u) + i32(k >> 1u);
-        let gy = oy + ly;
-        if (isFixed(gy)) { continue; }
-        let c = u32(ly * SPAN + lx);
-        var sp = tp[c - 1u] + tp[c + 1u];
-        var sq = tq[c - 1u] + tq[c + 1u];
-        var n = 2.0;
-        if (gy > 0) { sp += tp[c - u32(SPAN)]; sq += tq[c - u32(SPAN)]; n += 1.0; }
-        if (gy < h - 1) { sp += tp[c + u32(SPAN)]; sq += tq[c + u32(SPAN)]; n += 1.0; }
-        r += tf[c] - (L.c0 * tp[c] - L.c1 * (sp - n * tp[c]) / L.h2);
-        r2 += tg[c] - (L.c0 * tq[c] - L.c1 * (sq - n * tq[c]) / L.h2);
-      }
-      let ci = ccy * cw + ccx;
-      fc[ci] = 0.25 * r;
-      pc[ci] = 0.0;
-      if (pair) {
-        fc2[ci] = 0.25 * r2;
-        pc2[ci] = 0.0;
-      }
-    }
-  }
-}
-
-@compute @workgroup_size(256)
-fn smoothOnly(@builtin(workgroup_id) wid: vec3u, @builtin(local_invocation_index) li: u32) { smoothTile(wid, li, MODE_PLAIN, false); }
-
-@compute @workgroup_size(256)
-fn smoothOnlyInit(@builtin(workgroup_id) wid: vec3u, @builtin(local_invocation_index) li: u32) { smoothTile(wid, li, MODE_INIT, false); }
-
-@compute @workgroup_size(256)
-fn smoothDown(@builtin(workgroup_id) wid: vec3u, @builtin(local_invocation_index) li: u32) { smoothTile(wid, li, MODE_PLAIN, true); }
-
-@compute @workgroup_size(256)
-fn smoothDownInit(@builtin(workgroup_id) wid: vec3u, @builtin(local_invocation_index) li: u32) { smoothTile(wid, li, MODE_INIT, true); }
-
-@compute @workgroup_size(256)
-fn smoothDownDivergence(@builtin(workgroup_id) wid: vec3u, @builtin(local_invocation_index) li: u32) { smoothTile(wid, li, MODE_DIVERGENCE, true); }
-
-@compute @workgroup_size(256)
-fn smoothUp(@builtin(workgroup_id) wid: vec3u, @builtin(local_invocation_index) li: u32) { smoothTile(wid, li, MODE_PROLONG, false); }
-
-var<workgroup> cp: array<f32, 512>;
-var<workgroup> cq: array<f32, 512>;
-var<workgroup> cf: array<f32, 512>;
-var<workgroup> cg: array<f32, 512>;
-
-// The coarsest level (<= 512 cells) is solved with SOR in workgroup memory in a single dispatch.
-@compute @workgroup_size(256)
-fn coarseSolve(@builtin(local_invocation_index) li: u32) {
-  let n = L.w * L.h;
-  let pair = L.pair != 0u;
-  for (var c = li; c < n; c += 256u) {
-    cp[c] = p[c];
-    cf[c] = f[c];
-    if (pair) {
-      cq[c] = p2[c];
-      cg[c] = f2[c];
+    fftLine[reverseBits(e) >> shift] = v;
+    if (e < n / 2u) {
+      let a = -6.28318531 * f32(e) / f32(n);
+      twiddle[e] = vec2f(cos(a), sin(a));
     }
   }
   workgroupBarrier();
-  for (var k = 0u; k < 160u; k++) {
-    for (var c = li; c < n; c += 256u) {
-      let x = c % L.w;
-      let y = c / L.w;
-      if (((x + y + k) & 1u) != 0u || isFixed(i32(y))) { continue; }
-      let left = y * L.w + (x + L.w - 1u) % L.w;
-      let right = y * L.w + (x + 1u) % L.w;
-      var sp = cp[left] + cp[right];
-      var sq = cq[left] + cq[right];
-      var m = 2.0;
-      if (y > 0u) { sp += cp[c - L.w]; sq += cq[c - L.w]; m += 1.0; }
-      if (y < L.h - 1u) { sp += cp[c + L.w]; sq += cq[c + L.w]; m += 1.0; }
-      let denom = L.c0 + L.c1 * m / L.h2;
-      cp[c] = mix(cp[c], (cf[c] + L.c1 * sp / L.h2) / denom, 1.6);
-      if (pair) { cq[c] = mix(cq[c], (cg[c] + L.c1 * sq / L.h2) / denom, 1.6); }
+  for (var len = 2u; len <= n; len *= 2u) {
+    let span = len / 2u;
+    for (var b = li; b < n / 2u; b += 256u) {
+      let i0 = (b / span) * len + b % span;
+      let t = twiddle[(b % span) * (n / len)];
+      let q = fftLine[i0 + span];
+      let v = vec2f(q.x * t.x - q.y * t.y, q.x * t.y + q.y * t.x);
+      let u = fftLine[i0];
+      fftLine[i0] = u + v;
+      fftLine[i0 + span] = u - v;
     }
     workgroupBarrier();
   }
-  for (var c = li; c < n; c += 256u) {
-    p[c] = cp[c];
-    if (pair) { p2[c] = cq[c]; }
+  let base = select(0u, S.w * S.h, kind == KIND_VELOCITY);
+  for (var e = li; e < n; e += 256u) {
+    if (kind == KIND_VELOCITY || e <= n / 2u) { spec[base + row + e] = fftLine[e]; }
+  }
+}
+
+var<workgroup> pa: array<f32, LINE / 2u>;
+var<workgroup> pb: array<f32, LINE / 2u>;
+var<workgroup> pc: array<f32, LINE / 2u>;
+var<workgroup> pd: array<vec2f, LINE / 2u>;
+
+// One workgroup per x-frequency: exact tridiagonal solve along y by parallel cyclic reduction (up to 4 rows per thread).
+@compute @workgroup_size(256)
+fn solveColumns(@builtin(workgroup_id) wid: vec3u, @builtin(local_invocation_index) li: u32) {
+  let kind = S.baseKind + wid.y;
+  let k = wid.x;
+  // Real fields only need k <= W/2; the rest of the spectrum is the conjugate mirror.
+  if (kind != KIND_VELOCITY && k > S.w / 2u) { return; }
+  let n = S.h;
+  let c0 = S.coef[kind].x;
+  let c1 = S.coef[kind].y;
+  let base = select(0u, S.w * S.h, kind == KIND_VELOCITY);
+  let s = sin(3.14159265 * f32(k) / f32(S.w));
+  let eig = -4.0 * s * s;
+  for (var j = li; j < n; j += 256u) {
+    let edge = j == 0u || j == n - 1u;
+    var a = select(0.0, -c1, j > 0u);
+    var c = select(0.0, -c1, j < n - 1u);
+    var b = c0 - c1 * eig + c1 * select(2.0, 1.0, edge);
+    var d = spec[base + j * S.w + k];
+    // Plates are fixed-value rows; pressure is Neumann everywhere, so its mean (k = 0) is pinned at row 0.
+    if ((edge && kind != KIND_PRESSURE) || (kind == KIND_PRESSURE && k == 0u && j == 0u)) {
+      a = 0.0;
+      b = 1.0;
+      c = 0.0;
+      if (kind == KIND_PRESSURE) { d = vec2f(0.0); }
+    }
+    pa[j] = a;
+    pb[j] = b;
+    pc[j] = c;
+    pd[j] = d;
+  }
+  workgroupBarrier();
+  for (var dist = 1u; dist < n; dist *= 2u) {
+    var na: array<f32, 4>;
+    var nb: array<f32, 4>;
+    var nc: array<f32, 4>;
+    var nd: array<vec2f, 4>;
+    for (var r = 0u; r < 4u; r++) {
+      let j = li + r * 256u;
+      if (j >= n) { break; }
+      na[r] = 0.0;
+      nb[r] = pb[j];
+      nc[r] = 0.0;
+      nd[r] = pd[j];
+      if (j >= dist) {
+        let k1 = pa[j] / pb[j - dist];
+        na[r] = -pa[j - dist] * k1;
+        nb[r] -= pc[j - dist] * k1;
+        nd[r] -= pd[j - dist] * k1;
+      }
+      if (j + dist < n) {
+        let k2 = pc[j] / pb[j + dist];
+        nc[r] = -pc[j + dist] * k2;
+        nb[r] -= pa[j + dist] * k2;
+        nd[r] -= pd[j + dist] * k2;
+      }
+    }
+    workgroupBarrier();
+    for (var r = 0u; r < 4u; r++) {
+      let j = li + r * 256u;
+      if (j >= n) { break; }
+      pa[j] = na[r];
+      pb[j] = nb[r];
+      pc[j] = nc[r];
+      pd[j] = nd[r];
+    }
+    workgroupBarrier();
+  }
+  if (kind != KIND_PRESSURE) {
+    for (var j = li; j < n; j += 256u) {
+      spec[base + j * S.w + k] = pd[j] / pb[j];
+    }
+    return;
+  }
+  for (var j = li; j < n; j += 256u) {
+    pd[j] /= pb[j];
+  }
+  workgroupBarrier();
+  // Pressure writes its gradient instead, packed as gx + i*gy (both real fields), at k and its mirror W - k.
+  let sx = sin(6.28318531 * f32(k) / f32(S.w));
+  for (var j = li; j < n; j += 256u) {
+    let gx = vec2f(-sx * pd[j].y, sx * pd[j].x);
+    let gy = 0.5 * (pd[min(j + 1u, n - 1u)] - pd[max(j, 1u) - 1u]);
+    spec[j * S.w + k] = vec2f(gx.x - gy.y, gx.y + gy.x);
+    if (k > 0u && k < S.w / 2u) {
+      spec[j * S.w + S.w - k] = vec2f(gx.x + gy.y, gy.x - gx.y);
+    }
+  }
+}
+
+@compute @workgroup_size(256)
+fn ifftRows(@builtin(workgroup_id) wid: vec3u, @builtin(local_invocation_index) li: u32) {
+  let kind = S.baseKind + wid.y;
+  let n = S.w;
+  if (kind == KIND_PRESSURE && (wid.x == 0u || wid.x == S.h - 1u)) { return; }
+  let row = wid.x * n;
+  let base = select(0u, S.w * S.h, kind == KIND_VELOCITY);
+  let shift = countLeadingZeros(n) + 1u;
+  for (var e = li; e < n; e += 256u) {
+    var v = spec[base + row + e];
+    if (kind == KIND_TEMPERATURE && e > n / 2u) {
+      v = spec[row + n - e] * vec2f(1.0, -1.0);
+    }
+    fftLine[reverseBits(e) >> shift] = v;
+    if (e < n / 2u) {
+      let a = 6.28318531 * f32(e) / f32(n);
+      twiddle[e] = vec2f(cos(a), sin(a));
+    }
+  }
+  workgroupBarrier();
+  for (var len = 2u; len <= n; len *= 2u) {
+    let span = len / 2u;
+    for (var b = li; b < n / 2u; b += 256u) {
+      let i0 = (b / span) * len + b % span;
+      let t = twiddle[(b % span) * (n / len)];
+      let q = fftLine[i0 + span];
+      let v = vec2f(q.x * t.x - q.y * t.y, q.x * t.y + q.y * t.x);
+      let u = fftLine[i0];
+      fftLine[i0] = u + v;
+      fftLine[i0 + span] = u - v;
+    }
+    workgroupBarrier();
+  }
+  for (var e = li; e < n; e += 256u) {
+    let i = row + e;
+    let v = fftLine[e] / f32(n);
+    if (kind == KIND_PRESSURE) {
+      velX[i] -= v.x;
+      velY[i] -= v.y;
+    } else if (kind == KIND_TEMPERATURE) {
+      temp[i] = v.x;
+    } else {
+      velX[i] = v.x;
+      velY[i] = v.y;
+    }
   }
 }

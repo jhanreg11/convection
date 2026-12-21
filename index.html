@@ -30,11 +30,11 @@
     <div class="plate hot" title="Heating plate"></div>
   </div>
   <div id="status"></div>
+  <div id="gpu" style="color:#888;font-size:12px;font-variant-numeric:tabular-nums"></div>
   <div class="controls">
     <label><span>Rayleigh</span><input id="rayleigh" data-log type="range" min="3" max="9" step="0.1" value="6.5" /><output for="rayleigh"></output></label>
     <label><span>Prandtl</span><input id="prandtl" data-log type="range" min="-1" max="2" step="0.1" value="1.5" /><output for="prandtl"></output></label>
     <label><span>Speed</span><input id="speed" type="range" min="0.002" max="0.05" step="0.001" value="0.01" /><output for="speed"></output></label>
-    <label><span>V-cycles</span><input id="cycles" type="range" min="1" max="4" step="1" value="1" /><output for="cycles"></output></label>
     <div><button id="pause">Pause</button> <button id="reset">Reset</button></div>
   </div>
   <script type="module" src="src/main.js"></script>

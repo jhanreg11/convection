@@ -1,13 +1,5 @@
 const canvas = document.querySelector('canvas');
-// W = (even coarse width <= 32) * 2^k, so every multigrid level halves evenly down to <= 512 cells.
-const targetW = Math.min(1024, canvas.clientWidth * devicePixelRatio);
-const levelCount = Math.max(0, Math.ceil(Math.log2(targetW / 32)));
-const W = 2 * Math.max(1, Math.floor(targetW / 2 ** levelCount / 2)) * 2 ** levelCount;
-const H = W / 2;
-const N = W * H;
 const status = document.querySelector('#status');
-canvas.width = W;
-canvas.height = H;
 
 if (!window.isSecureContext) {
   status.textContent = 'WebGPU needs a secure context: open via http://localhost, not file:// or a LAN IP.';
@@ -22,7 +14,19 @@ if (!adapter) {
   status.textContent = 'WebGPU is enabled but no GPU adapter was found. Check chrome://gpu for the WebGPU status.';
   throw new Error('No adapter');
 }
-const device = await adapter.requestDevice();
+const canTime = adapter.features.has('timestamp-query');
+const workgroupBytes = adapter.limits.maxComputeWorkgroupStorageSize;
+const device = await adapter.requestDevice({
+  requiredFeatures: canTime ? ['timestamp-query'] : [],
+  requiredLimits: { maxComputeWorkgroupStorageSize: workgroupBytes },
+});
+// The FFT needs a power-of-two width, and a whole row (12 * W bytes) must fit in workgroup memory.
+const maxW = Math.min(2048, 2 ** Math.floor(Math.log2(workgroupBytes / 12)));
+const W = 2 ** Math.max(6, Math.floor(Math.log2(Math.min(maxW, canvas.clientWidth * devicePixelRatio))));
+const H = W / 2;
+const N = W * H;
+canvas.width = W;
+canvas.height = H;
 const ctx = canvas.getContext('webgpu');
 const format = navigator.gpu.getPreferredCanvasFormat();
 ctx.configure({ device, format });
@@ -36,74 +40,49 @@ const [simCode, renderCode] = await Promise.all([
 const STORAGE = GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST;
 const UNIFORM = GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST;
 const paramBuf = device.createBuffer({ size: 64, usage: UNIFORM });
-const [velX, velY, temp, pres, rhsX, rhsY, rhsT, div] = [...Array(8)].map(() => device.createBuffer({ size: N * 4, usage: STORAGE }));
-const unused = [...Array(6)].map(() => device.createBuffer({ size: 4, usage: STORAGE }));
-
-const levels = [];
-for (let w = W, h = H; ; w /= 2, h /= 2) {
-  levels.push({
-    w,
-    h,
-    scratch: levels.length ? [...Array(4)].map(() => device.createBuffer({ size: w * h * 4, usage: STORAGE })) : null,
-    uniforms: [0, 1, 2].map(() => device.createBuffer({ size: 32, usage: UNIFORM })),
-  });
-  // coarseSolve runs the coarsest level in workgroup memory sized for 512 cells.
-  if (w * h <= 512) break;
-}
-
-// Solve kinds index levels[l].uniforms: 0 = pressure, 1 = temperature diffusion, 2 = viscosity.
-// Level 0 buffers per solve: [p, f, p2, f2]. Velocity solves x and y together; pressure reads velX/velY as p2/f2.
-const solves = [
-  { kind: 1, top: [temp, rhsT, unused[0], unused[1]] },
-  { kind: 2, top: [velX, rhsX, velY, rhsY] },
-  { kind: 0, top: [pres, div, velX, velY] },
-];
+const [velX, velY, temp, rhsX, rhsY, rhsT] = [...Array(6)].map(() => device.createBuffer({ size: N * 4, usage: STORAGE }));
+// Spectra: temperature or pressure in the first half, velocity in the second.
+const spec = device.createBuffer({ size: N * 16, usage: STORAGE });
 
 const storageEntry = (binding) => ({ binding, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'storage' } });
 const uniformEntry = (binding) => ({ binding, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'uniform' } });
-const advectLayout = device.createBindGroupLayout({ entries: [uniformEntry(0), ...[1, 2, 3, 4, 5, 6, 7].map(storageEntry)] });
-const solveLayout = device.createBindGroupLayout({ entries: [uniformEntry(10), ...[11, 12, 13, 14, 15, 16, 17, 18].map(storageEntry)] });
+const simLayout = device.createBindGroupLayout({ entries: [uniformEntry(0), uniformEntry(20), ...[1, 2, 3, 5, 6, 7, 25].map(storageEntry)] });
 
-const advectGroup = device.createBindGroup({
-  layout: advectLayout,
-  entries: [paramBuf, velX, velY, temp, pres, rhsX, rhsY, rhsT].map((buffer, binding) => ({ binding, resource: { buffer } })),
-});
+// Diffusion solves temperature (kind 1) and velocity (kind 2) in the same passes; pressure (kind 0) follows.
+const solves = [
+  { name: 'diffusion', baseKind: 1, kinds: 2 },
+  { name: 'pressure', baseKind: 0, kinds: 1 },
+];
 for (const s of solves) {
-  s.groups = levels.map((lv, l) =>
-    device.createBindGroup({
-      layout: solveLayout,
-      entries: [
-        [10, lv.uniforms[s.kind]],
-        [11, (l === 0 ? s.top : lv.scratch)[0]],
-        [12, (l === 0 ? s.top : lv.scratch)[1]],
-        [13, levels[l + 1]?.scratch[0] ?? unused[2]],
-        [14, levels[l + 1]?.scratch[1] ?? unused[3]],
-        [15, (l === 0 ? s.top : lv.scratch)[2]],
-        [16, (l === 0 ? s.top : lv.scratch)[3]],
-        [17, levels[l + 1]?.scratch[2] ?? unused[4]],
-        [18, levels[l + 1]?.scratch[3] ?? unused[5]],
-      ].map(([binding, buffer]) => ({ binding, resource: { buffer } })),
-    }),
-  );
+  s.uniform = device.createBuffer({ size: 64, usage: UNIFORM });
+  s.group = device.createBindGroup({
+    layout: simLayout,
+    entries: [
+      [0, paramBuf],
+      [1, velX],
+      [2, velY],
+      [3, temp],
+      [5, rhsX],
+      [6, rhsY],
+      [7, rhsT],
+      [20, s.uniform],
+      [25, spec],
+    ].map(([binding, buffer]) => ({ binding, resource: { buffer } })),
+  });
 }
+const advectGroup = solves[0].group;
 
 const simModule = device.createShaderModule({ code: simCode });
-const [advect, introFill, noiseBlurX, noiseBlurY] = ['advect', 'introFill', 'noiseBlurX', 'noiseBlurY'].map((entryPoint) =>
-  device.createComputePipeline({
-    layout: device.createPipelineLayout({ bindGroupLayouts: [advectLayout] }),
-    compute: { module: simModule, entryPoint },
-  }),
-);
-const solveLayoutPipeline = device.createPipelineLayout({ bindGroupLayouts: [solveLayout] });
-const [smoothOnly, smoothOnlyInit, smoothDown, smoothDownInit, smoothDownDivergence, smoothUp, coarseSolve] = [
-  'smoothOnly',
-  'smoothOnlyInit',
-  'smoothDown',
-  'smoothDownInit',
-  'smoothDownDivergence',
-  'smoothUp',
-  'coarseSolve',
-].map((entryPoint) => device.createComputePipeline({ layout: solveLayoutPipeline, compute: { module: simModule, entryPoint } }));
+const simPipelineLayout = device.createPipelineLayout({ bindGroupLayouts: [simLayout] });
+const [advect, introFill, noiseBlurX, noiseBlurY, fftRows, solveColumns, ifftRows] = [
+  'advect',
+  'introFill',
+  'noiseBlurX',
+  'noiseBlurY',
+  'fftRows',
+  'solveColumns',
+  'ifftRows',
+].map((entryPoint) => device.createComputePipeline({ layout: simPipelineLayout, compute: { module: simModule, entryPoint, constants: { LINE: W } } }));
 
 const renderModule = device.createShaderModule({ code: renderCode });
 const renderPipeline = device.createRenderPipeline({
@@ -128,6 +107,35 @@ let introFrames = 0;
 let noiseSeed = 0;
 let noisePending = true;
 
+// Run every pipeline once before the first frame so drivers finish compiling them up front; reset() then clears the state.
+{
+  const warmEnc = device.createCommandEncoder();
+  const warmPass = warmEnc.beginComputePass();
+  warmPass.setBindGroup(0, advectGroup);
+  for (const pipeline of [advect, introFill, noiseBlurX, noiseBlurY]) {
+    warmPass.setPipeline(pipeline);
+    warmPass.dispatchWorkgroups(1);
+  }
+  warmPass.setBindGroup(0, solves[1].group);
+  for (const pipeline of [fftRows, solveColumns, ifftRows]) {
+    warmPass.setPipeline(pipeline);
+    warmPass.dispatchWorkgroups(1);
+  }
+  warmPass.end();
+  device.queue.submit([warmEnc.finish()]);
+  await device.queue.onSubmittedWorkDone();
+}
+
+const MAX_QUERIES = 256;
+const querySet = canTime ? device.createQuerySet({ type: 'timestamp', count: MAX_QUERIES }) : null;
+const resolveBuf = canTime ? device.createBuffer({ size: MAX_QUERIES * 8, usage: GPUBufferUsage.QUERY_RESOLVE | GPUBufferUsage.COPY_SRC }) : null;
+const readBuf = canTime ? device.createBuffer({ size: MAX_QUERIES * 8, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST }) : null;
+const gpuEl = document.querySelector('#gpu');
+const gpuTotals = {};
+let gpuFrames = 0;
+let timingBusy = false;
+let frameCount = 0;
+
 function reset() {
   phases = [...Array(5)].map(() => Math.random() * 2 * Math.PI);
   noiseSeed = Math.floor(Math.random() * 1e6);
@@ -137,7 +145,6 @@ function reset() {
   introFrames = 0;
   device.queue.writeBuffer(velX, 0, new Float32Array(N));
   device.queue.writeBuffer(velY, 0, new Float32Array(N));
-  device.queue.writeBuffer(pres, 0, new Float32Array(N));
 }
 reset();
 
@@ -163,9 +170,7 @@ document.querySelector('#reset').addEventListener('click', reset);
 const CFL = 3;
 const cells = H - 1;
 const params = new ArrayBuffer(64);
-const levelParams = new ArrayBuffer(32);
-const levelU32 = new Uint32Array(levelParams);
-const levelF32 = new Float32Array(levelParams);
+const solveParams = new ArrayBuffer(64);
 const fpsEl = document.querySelector('#fps');
 let fpsFrames = 0;
 let fpsStart = performance.now();
@@ -180,6 +185,13 @@ function frame(now) {
     fpsEl.textContent = `${((fpsFrames * 1000) / (now - fpsStart)).toFixed(0)} FPS · ${W}×${H} · ${steps} steps/frame`;
     fpsFrames = 0;
     fpsStart = now;
+    if (gpuFrames) {
+      const parts = Object.entries(gpuTotals).map(([name, ms]) => `${name} ${(ms / gpuFrames).toFixed(2)}`);
+      const total = Object.values(gpuTotals).reduce((a, b) => a + b, 0) / gpuFrames;
+      gpuEl.textContent = `GPU ms/frame: ${parts.join(' · ')} · total ${total.toFixed(2)}`;
+      for (const name in gpuTotals) delete gpuTotals[name];
+      gpuFrames = 0;
+    }
   }
 
   const intro = Math.min(1, Math.max(0, (now - introStart) / INTRO_MS));
@@ -198,19 +210,32 @@ function frame(now) {
     [1, (CFL * cells) / Math.sqrt(ra * pr)],
     [1, CFL * cells * Math.sqrt(pr / ra)],
   ];
-  levels.forEach((lv, l) => {
-    operators.forEach(([c0, c1], kind) => {
-      levelU32.set([lv.w, lv.h]);
-      levelF32.set([4 ** l, c0, c1], 2);
-      levelU32[5] = kind !== 0 && l === 0 ? 1 : 0;
-      levelU32[6] = kind === 2 ? 1 : 0;
-      device.queue.writeBuffer(lv.uniforms[kind], 0, levelParams);
-    });
-  });
+  for (const s of solves) {
+    new Uint32Array(solveParams).set([W, H, s.baseKind]);
+    operators.forEach((op, kind) => new Float32Array(solveParams).set(op, 4 + 4 * kind));
+    device.queue.writeBuffer(s.uniform, 0, solveParams);
+  }
 
   const enc = device.createCommandEncoder();
-  const pass = enc.beginComputePass();
+  // Every 30th frame is split into one timestamped pass per phase; other frames use a single pass, which runs faster.
+  const timed = canTime && !timingBusy && frameCount++ % 30 === 0;
+  const passNames = [];
+  const timestampWrites = (name) => {
+    if (!timed || passNames.length * 2 + 2 > MAX_QUERIES) return undefined;
+    passNames.push(name);
+    return { querySet, beginningOfPassWriteIndex: passNames.length * 2 - 2, endOfPassWriteIndex: passNames.length * 2 - 1 };
+  };
+  let openPass = null;
+  const computePass = (name) => {
+    if (timed || !openPass) {
+      openPass?.end();
+      openPass = enc.beginComputePass({ timestampWrites: timestampWrites(name) });
+    }
+    return openPass;
+  };
+
   if (!introDone) {
+    const pass = computePass('intro');
     pass.setBindGroup(0, advectGroup);
     if (noisePending) {
       pass.setPipeline(noiseBlurX);
@@ -223,50 +248,48 @@ function frame(now) {
     pass.dispatchWorkgroups(Math.ceil(W / 16), Math.ceil(H / 16));
     introDone = intro >= 1;
   }
-  const last = levels.length - 1;
   for (let step = 0; !paused && introDone && step < steps; step++) {
-    pass.setBindGroup(0, advectGroup);
-    pass.setPipeline(advect);
-    pass.dispatchWorkgroups(Math.ceil(W / 16), Math.ceil(H / 16));
+    const advectPass = computePass('advect');
+    advectPass.setBindGroup(0, advectGroup);
+    advectPass.setPipeline(advect);
+    advectPass.dispatchWorkgroups(Math.ceil(W / 16), Math.ceil(H / 16));
 
     for (const s of solves) {
-      const alpha = operators[s.kind][1];
-      // Mild diffusion is solved by a few fine-grid sweeps (2 per dispatch); otherwise use multigrid V-cycles.
-      if (s.kind !== 0 && alpha <= 4) {
-        pass.setBindGroup(0, s.groups[0]);
-        for (let d = 0; d < Math.ceil((2 + 2 * alpha) / 2); d++) {
-          pass.setPipeline(d === 0 ? smoothOnlyInit : smoothOnly);
-          pass.dispatchWorkgroups(Math.ceil(W / 16), Math.ceil(H / 16));
-        }
-        continue;
-      }
-      for (let c = 0; c < +controls.cycles.value; c++) {
-        for (let l = 0; l < last; l++) {
-          pass.setBindGroup(0, s.groups[l]);
-          pass.setPipeline(l > 0 || c > 0 ? smoothDown : s.kind === 0 ? smoothDownDivergence : smoothDownInit);
-          pass.dispatchWorkgroups(Math.ceil(levels[l].w / 16), Math.ceil(levels[l].h / 16));
-        }
-        pass.setBindGroup(0, s.groups[last]);
-        pass.setPipeline(coarseSolve);
-        pass.dispatchWorkgroups(1);
-        for (let l = last - 1; l >= 0; l--) {
-          pass.setBindGroup(0, s.groups[l]);
-          pass.setPipeline(smoothUp);
-          pass.dispatchWorkgroups(Math.ceil(levels[l].w / 16), Math.ceil(levels[l].h / 16));
-        }
-      }
+      const pass = computePass(s.name);
+      pass.setBindGroup(0, s.group);
+      pass.setPipeline(fftRows);
+      pass.dispatchWorkgroups(H, s.kinds);
+      pass.setPipeline(solveColumns);
+      pass.dispatchWorkgroups(s.kinds === 2 ? W : W / 2 + 1, s.kinds);
+      pass.setPipeline(ifftRows);
+      pass.dispatchWorkgroups(H, s.kinds);
     }
   }
-  pass.end();
+  openPass?.end();
 
   const rpass = enc.beginRenderPass({
     colorAttachments: [{ view: ctx.getCurrentTexture().createView(), loadOp: 'clear', storeOp: 'store', clearValue: [0, 0, 0, 1] }],
+    timestampWrites: timestampWrites('render'),
   });
   rpass.setPipeline(renderPipeline);
   rpass.setBindGroup(0, renderGroup);
   rpass.draw(3);
   rpass.end();
+  if (passNames.length) {
+    enc.resolveQuerySet(querySet, 0, passNames.length * 2, resolveBuf, 0);
+    enc.copyBufferToBuffer(resolveBuf, 0, readBuf, 0, passNames.length * 16);
+  }
   device.queue.submit([enc.finish()]);
+  if (passNames.length) {
+    timingBusy = true;
+    readBuf.mapAsync(GPUMapMode.READ, 0, passNames.length * 16).then(() => {
+      const times = new BigInt64Array(readBuf.getMappedRange(0, passNames.length * 16));
+      passNames.forEach((name, k) => (gpuTotals[name] = (gpuTotals[name] ?? 0) + Number(times[2 * k + 1] - times[2 * k]) / 1e6));
+      gpuFrames++;
+      readBuf.unmap();
+      timingBusy = false;
+    });
+  }
   requestAnimationFrame(frame);
 }
 requestAnimationFrame(frame);
