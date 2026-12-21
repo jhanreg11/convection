@@ -1,0 +1,15 @@
+{
+ "nusselt": 17.33549211671858,
+ "plumeWavenumber": 4.246979478654312,
+ "fineScaleFraction": 0.03927026134243873,
+ "settings": {
+  "seeds": [
+   1,
+   2,
+   3
+  ],
+  "rayleigh_log10": 6.5,
+  "prandtl_log10": 1.5,
+  "speed": 0.01
+ }
+}
