@@ -1,0 +1,40 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 820 230" font-family="Helvetica, Arial, sans-serif" font-size="14">
+  <defs><marker id="arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="8" markerHeight="8" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#333"/></marker></defs>
+  <rect width="820" height="230" fill="white"/>
+  <g>
+    <rect x="10" y="40" width="170" height="110" rx="10" fill="#fdebd0" stroke="#e67e22" stroke-width="2"/>
+    <text x="95" y="65" text-anchor="middle" font-weight="bold">1. Advect</text>
+    <text x="95" y="88" text-anchor="middle" font-size="12">trace each cell backwards,</text>
+    <text x="95" y="104" text-anchor="middle" font-size="12">copy what was there;</text>
+    <text x="95" y="120" text-anchor="middle" font-size="12">add buoyancy</text>
+    <text x="95" y="138" text-anchor="middle" font-size="11" fill="#666">(hot up, cold down)</text>
+  </g>
+  <g>
+    <rect x="215" y="40" width="170" height="110" rx="10" fill="#d6eaf8" stroke="#2e86de" stroke-width="2"/>
+    <text x="300" y="65" text-anchor="middle" font-weight="bold">2. Diffuse</text>
+    <text x="300" y="88" text-anchor="middle" font-size="12">spread heat and</text>
+    <text x="300" y="104" text-anchor="middle" font-size="12">momentum (implicit:</text>
+    <text x="300" y="120" text-anchor="middle" font-size="12">one big solve)</text>
+  </g>
+  <g>
+    <rect x="420" y="40" width="170" height="110" rx="10" fill="#d5f5e3" stroke="#27ae60" stroke-width="2"/>
+    <text x="505" y="65" text-anchor="middle" font-weight="bold">3. Project</text>
+    <text x="505" y="88" text-anchor="middle" font-size="12">solve for pressure,</text>
+    <text x="505" y="104" text-anchor="middle" font-size="12">subtract its gradient:</text>
+    <text x="505" y="120" text-anchor="middle" font-size="12">in = out everywhere</text>
+  </g>
+  <g>
+    <rect x="625" y="40" width="170" height="110" rx="10" fill="#eaecee" stroke="#555" stroke-width="2"/>
+    <text x="710" y="65" text-anchor="middle" font-weight="bold">4. Draw</text>
+    <text x="710" y="88" text-anchor="middle" font-size="12">temperature → gray</text>
+    <text x="710" y="104" text-anchor="middle" font-size="12">(black hot, white cold)</text>
+    <text x="710" y="120" text-anchor="middle" font-size="12">once per frame</text>
+  </g>
+  <path d="M182,95 L212,95" stroke="#333" stroke-width="2" marker-end="url(#arrow)"/>
+  <path d="M387,95 L417,95" stroke="#333" stroke-width="2" marker-end="url(#arrow)"/>
+  <path d="M592,95 L622,95" stroke="#333" stroke-width="2" marker-end="url(#arrow)"/>
+  <path d="M505,152 C505,205 95,205 95,155" stroke="#333" stroke-width="2" fill="none" stroke-dasharray="6 4" marker-end="url(#arrow)"/>
+  <text x="300" y="222" text-anchor="middle" font-size="12" fill="#333">repeat steps 1–3 several times per frame (2 at 1024 wide, 7 at 4096)</text>
+  <rect x="215" y="10" width="375" height="22" rx="5" fill="#fef9e7" stroke="#b7950b"/>
+  <text x="402" y="26" text-anchor="middle" font-size="12">steps 2 and 3 share the FFT + chain solver (section 3.4)</text>
+</svg>

@@ -10,9 +10,17 @@ Picture a thin, wide tank of liquid, seen from the side. The bottom plate is kep
 
 Liquid near the bottom plate warms up. Warm liquid expands a tiny bit, so it's slightly less dense than the liquid above it, and it wants to rise. Liquid near the top plate cools, gets denser, and wants to sink. But it can't all move at once. Liquid can't just vanish from one place and appear in another; whatever rises has to be replaced by something sinking. So the motion organizes itself into **plumes**: mushroom-shaped columns of hot liquid shooting up, cold ones falling down, and loops of flow (convection cells) in between.
 
+![The setup: hot plate below, cold plate above. Hot plumes rise, cold plumes sink, and the flow between them turns in rolls. The left and right edges wrap around.](writeup-figures/tank_schematic.svg)
+
+*The setup: hot plate below, cold plate above. Hot plumes rise, cold plumes sink, and the flow between them turns in rolls. The left and right edges wrap around.*
+
 This is **Rayleigh–Bénard convection**. It's the same thing that happens in a pot of water on the stove, in the Earth's mantle, in the outer layer of the Sun, and in the air above a hot road.
 
 The simulation starts with a hot pool sitting under a cold pool, with a gently wavy boundary between them. That's unstable, like holding a glass of water upside down, and it breaks into plumes within a few seconds.
+
+![A real frame from the simulator (1024 × 512, seed 1, about 12 free-fall times in). Red arrows show where the liquid is moving. Notice the thin dark layer on the hot plate and the light layer under the cold plate.](writeup-figures/snapshot_with_flow.png)
+
+*A real frame from the simulator (1024 × 512, seed 1, about 12 free-fall times in). Red arrows show where the liquid is moving. Notice the thin dark layer on the hot plate and the light layer under the cold plate.*
 
 ---
 
@@ -80,6 +88,10 @@ Here g is gravity, α is how much the liquid expands per degree, ΔT is the temp
 
 **The default is Pr = 10^1.5 ≈ 32**, a liquid more sluggish than water. With a high Prandtl number, the velocity field is smooth and lazy, while temperature can form thin, sharp sheets and filaments, because heat diffuses much more slowly than momentum. That's why the plumes have crisp edges.
 
+![What the tank does at each Rayleigh number. The default setting sits in the wobbly-plume range, well below full turbulence. The boundaries between regimes are approximate.](writeup-figures/rayleigh_regimes.png)
+
+*What the tank does at each Rayleigh number. The default setting sits in the wobbly-plume range, well below full turbulence. The boundaries between regimes are approximate.*
+
 ### 2.6 How much heat gets through: the Nusselt number
 
 If the liquid sat still, heat would just conduct from bottom to top. Convection carries extra heat by physically moving hot liquid up. The **Nusselt number, Nu**, is the ratio:
@@ -93,6 +105,10 @@ In the simulation at the default settings, **Nu ≈ 17**: the moving liquid carr
 ### 2.7 Boundary layers: where the action is
 
 Right next to each plate there's a thin layer where the liquid barely moves and heat crosses mostly by conduction. Its thickness is roughly H / (2·Nu), about 3% of the tank height here. Plumes peel off these layers like drops falling from a faucet. Resolving these thin layers is the main reason a simulation needs a fine grid.
+
+![Temperature averaged across the width, from the frame above. Without flow it would be the dotted straight line. With convection the middle is well mixed, and almost the whole temperature drop happens in thin layers at the plates. (This one frame gives Nu ≈ 15; the long-run average is about 17.)](writeup-figures/mean_temperature_profile.png)
+
+*Temperature averaged across the width, from the frame above. Without flow it would be the dotted straight line. With convection the middle is well mixed, and almost the whole temperature drop happens in thin layers at the plates. (This one frame gives Nu ≈ 15; the long-run average is about 17.)*
 
 ### 2.8 Why it never settles down: chaos
 
@@ -123,7 +139,15 @@ The **speed** slider sets how much simulated time passes per frame: 0.01 free-fa
 
 Every step does the four effects from section 2.2, in order.
 
+![One simulation step. Steps 1 to 3 repeat several times per frame; drawing happens once per frame.](writeup-figures/step_pipeline.svg)
+
+*One simulation step. Steps 1 to 3 repeat several times per frame; drawing happens once per frame.*
+
 **1. Advect: "where did this liquid come from?"** For each cell, the simulation looks at the local velocity and traces *backwards* in time to find where that bit of liquid was one step ago. It reads the temperature and velocity there, blending the four nearest cells, and copies them into the cell. This is called **semi-Lagrangian advection**. The backward trick makes it stable no matter how big the step is; the forward version blows up if the liquid moves more than a cell per step. It also adds the buoyancy kick: hot cells get pushed up and cold ones down.
+
+![Semi-Lagrangian advection. To update the blue cell, follow the flow backwards for one step, then read the value there by blending the four closest cells.](writeup-figures/semi_lagrangian_backtrace.svg)
+
+*Semi-Lagrangian advection. To update the blue cell, follow the flow backwards for one step, then read the value there by blending the four closest cells.*
 
 **2. Diffuse heat and velocity.** Heat spreads and momentum smears. The obvious way is "each cell averages a bit with its neighbors", but that becomes unstable if the step is too long. Instead the simulation uses an **implicit** method. It solves "what field, after spreading, gives the field I have now?" That's stable for any step size, but it means solving a big system of equations with one unknown per cell.
 
@@ -141,6 +165,10 @@ Steps 2 and 3 both mean solving one big linear system with millions of unknowns,
 
 **Then back.** An inverse FFT turns the waves back into rows of cells.
 
+![The fast solver. The FFT turns each row into waves. Each wave then becomes a separate vertical chain, which is solved exactly. An inverse FFT turns the waves back into cells.](writeup-figures/fft_chain_solver.svg)
+
+*The fast solver. The FFT turns each row into waves. Each wave then becomes a separate vertical chain, which is solved exactly. An inverse FFT turns the waves back into cells.*
+
 The result is an exact answer (to rounding), not an approximation that gets refined over many passes. The earlier version of this project used **multigrid**, an iterative method that improves a guess by working on coarser and coarser copies of the grid. That's faster to write but only approximate. The FFT solver cut the leftover divergence about 10× and made the whole frame about 25% faster (4.6 ms down to 3.4 ms of GPU time at 1024 × 512).
 
 ### 3.5 Why a GPU, and why it's fast
@@ -154,6 +182,10 @@ The surprise when optimizing: the GPU's arithmetic is rarely the bottleneck. **M
 How long can one time step be? A classic rule (the **CFL condition**, after Courant, Friedrichs and Lewy) limits how many cells the liquid may move per step. This simulator uses up to 3 cells per step, measured at free-fall speed. At 2048 wide that means 3 steps per frame; at 4096 wide, 7. A finer grid has smaller cells, so the liquid crosses more of them in the same time, and you need more steps.
 
 That's the brutal part of resolution. Doubling the width gives 4× the cells, and also about 2× the steps: roughly 8× the work per frame.
+
+![Why high resolution is expensive. Steps per frame are rounded to whole numbers, so the jumps are uneven (3× then 9×), but on average each doubling of width costs about 8×.](writeup-figures/resolution_cost.png)
+
+*Why high resolution is expensive. Steps per frame are rounded to whole numbers, so the jumps are uneven (3× then 9×), but on average each doubling of width costs about 8×.*
 
 ---
 
@@ -176,8 +208,16 @@ The simulation measured how much of the temperature pattern lives at each size s
 
 The reason is heat diffusion. Small temperature wiggles smooth out very fast: the smoothing rate goes like 1/size². A wiggle 32 cells wide is erased in a small fraction of a free-fall time, faster than the flow can create it. So at Ra = 3 million and Pr = 32, a 4096 grid would look the same as a 2048 grid. The extra cells only start to matter at much higher Rayleigh numbers.
 
+![How much of the temperature pattern lives at each size, on the 4096-wide grid. Almost nothing is smaller than about 64 cells; below 32 cells there is only rounding error.](results/figures/1.1.1_temperature_variance_by_wavelength_octave.png)
+
+*How much of the temperature pattern lives at each size, on the 4096-wide grid. Almost nothing is smaller than about 64 cells; below 32 cells there is only rounding error.*
+
 **2. The step-size rule was far too cautious.**
 The 3-cells-per-step limit assumed liquid moving at free-fall speed. The real flow moves at only a fraction of that, and the backward-tracing advection is stable anyway. Taking **1 step per frame instead of 7** gave **33 FPS instead of 4.8** (6.9×). Heat transport changed by only 3.5%. The plumes came out slightly sharper, because each step adds a little numerical blur, and fewer steps means less of it.
+
+![Frame time at 4096 wide against steps per frame. Time grows in direct proportion to the step count, so fewer steps is the biggest lever. The dashed line is the 60 FPS goal.](results/figures/1.3.1_frame_time_by_steps_per_frame.png)
+
+*Frame time at 4096 wide against steps per frame. Time grows in direct proportion to the step count, so fewer steps is the biggest lever. The dashed line is the 60 FPS goal.*
 
 **3. The solver itself had about 2× of headroom.**
 A rewrite of the FFT and chain-solver kernels made each step 1.83× faster with identical results. The main changes:
