@@ -191,7 +191,9 @@ pauseBtn.addEventListener('click', () => {
 document.querySelector('#reset').addEventListener('click', reset);
 
 // Physics is in tank units (height 1, free-fall time 1); each step advances CFL / (H - 1) of that time.
-const CFL = 3;
+// A frame takes a fixed number of steps; CFL (cells of free-fall motion per step) follows from the speed slider.
+const STEPS_PER_FRAME = 1;
+let CFL = 3;
 const cells = H - 1;
 const params = new ArrayBuffer(64);
 const solveParams = new ArrayBuffer(64);
@@ -202,7 +204,8 @@ let fpsStart = performance.now();
 async function frame(now) {
   const ra = 10 ** controls.rayleigh.value;
   const pr = 10 ** controls.prandtl.value;
-  const steps = Math.max(1, Math.round((controls.speed.value * cells) / CFL));
+  const steps = STEPS_PER_FRAME;
+  CFL = (controls.speed.value * cells) / steps;
 
   fpsFrames++;
   if (now - fpsStart >= 500) {
