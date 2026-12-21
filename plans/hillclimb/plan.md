@@ -53,10 +53,12 @@ Measured before the hillclimb: 2048×1024 costs about 5 ms of GPU time per step.
 ## Candidate queue
 | Rank | Candidate | Source | Hypothesis | Expected gain | Probability | Time | Status |
 |---|---|---|---|---|---|---|---|
-| 1 | One step per frame (dt = speed, CFL = speed·cells ≈ 20.5) | first principles L1 | Real speeds are 0.1–0.3 of free-fall, so 1 step per frame is accurate; cost falls 7× | 4.8 → about 30 FPS | 0.75 | 0.3 h | running as 1.3 |
-| 2 | Two steps per frame (CFL ≈ 10.2) | first principles L1 | Same, with more accuracy margin | 4.8 → about 15 FPS | 0.8 | 0.3 h | running as 1.2 |
-| 3 | Dual resolution: velocity and pressure on W/4 (1024×512), temperature on 4096 | first principles L2; literature (Ostilla-Mónico 2015) | Velocity is over-resolved about 4×; 78% of step traffic is velocity and pressure | per step 21 → about 6 ms | 0.7 | 3–5 h | running as 1.4 |
+| 1 | One step per frame (dt = speed, CFL = speed·cells ≈ 20.5) | first principles L1 | Real speeds are 0.1–0.3 of free-fall, so 1 step per frame is accurate; cost falls 7× | 4.8 → about 30 FPS | 0.75 | 0.3 h | done as 1.3 (33.1 FPS, provisional incumbent) |
+| 2 | Two steps per frame (CFL ≈ 10.2) | first principles L1 | Same, with more accuracy margin | 4.8 → about 15 FPS | 0.8 | 0.3 h | done as 1.2 (16.6 FPS, kept) |
+| 3 | Dual resolution: velocity and pressure on W/4 (1024×512), temperature on 4096 | first principles L2; literature (Ostilla-Mónico 2015) | Velocity is over-resolved about 4×; 78% of step traffic is velocity and pressure | per step 21 → about 6 ms | 0.7 | 3–5 h | running as 1.4 (from 1.1; combine with 1.3 when done) |
 | 4 | Column-solve and FFT kernel rewrite: coalesced columns, serial Thomas-style sweep, no twiddle array | first principles L4 | Kernels run about 3× above their bandwidth floor | 1.5–2.5× per solve | 0.8 | 2–5 h | running as 1.5 |
-| 5 | Explicit fine-grid temperature diffusion (RKL super-time-stepping) fused with temperature advection | first principles L3 | Replaces the 4096 temperature FFT solve (4–6 ms) with about 0.6 ms | 1.5–2.5× on top of 1 + 3 | 0.7 | 2 h | running as 1.6 |
-| 6 | Combination of the winners (1 + 3 + 5, then 4) | plan | Gains multiply | target 60 FPS | 0.6 | 1 h | queued |
+| 5 | Explicit fine-grid temperature diffusion (RKL super-time-stepping) fused with temperature advection | first principles L3 | Replaces the 4096 temperature FFT solve (4–6 ms) with about 0.6 ms | 1.5–2.5× on top of 1 + 3 | 0.7 | 2 h | running as 1.6 (less promising at 1 step: needs about 6 stages) |
+| 6 | 1.3 + dual resolution (1.4) | analysis of 1.3 | Velocity and pressure fall to about 1/16 of their cost; expected 9–11 ms per frame | 33 → 60 FPS | 0.6 | 1 h | queued (needs 1.4) |
+| 6b | 1.3 + kernel rewrite (1.5) | analysis of 1.3 | Single-grid hedge | 33 → 50–80 FPS | 0.5 | 0.5 h | queued (needs 1.5) |
+| 6c | 1.3 with a second-order back-trace, plus the velocity-units fix for the speed slider | analysis of 1.3 | Part of the fine-band rise is O(dt) error | fine band +10–18%, FPS −3–6% | 0.4 | 0.5 h | queued |
 | 7 | f16 storage for temperature and advection velocity | literature | Bandwidth-bound kernels | 1.1–1.3× | 0.5 | 3 h | queued |
