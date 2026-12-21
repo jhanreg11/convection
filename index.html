@@ -12,7 +12,7 @@
     .plate { height: 10px; border-radius: 3px; }
     .cold { background: linear-gradient(90deg, #1e3a8a, #60a5fa, #1e3a8a); }
     .hot { background: linear-gradient(90deg, #7f1d1d, #f97316, #7f1d1d); }
-    canvas { display: block; width: 100%; aspect-ratio: 2 / 1; cursor: crosshair; touch-action: none; }
+    canvas { display: block; width: 100%; aspect-ratio: 2 / 1; }
     .controls { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 8px 20px; width: min(96vw, 1200px); }
     label { display: flex; align-items: center; gap: 8px; }
     label span { width: 90px; color: #aaa; }
@@ -20,11 +20,10 @@
     output { width: 52px; text-align: right; font-variant-numeric: tabular-nums; }
     button { background: #222; color: #ddd; border: 1px solid #444; border-radius: 4px; padding: 6px 14px; cursor: pointer; }
     #status { color: #f87171; }
-    .hint { color: #888; font-size: 12px; }
   </style>
 </head>
 <body>
-  <h1>Rayleigh–Bénard convection</h1>
+  <h1>Rayleigh–Bénard convection <span id="fps" style="color:#888;font-weight:400"></span></h1>
   <div class="tank">
     <div class="plate cold" title="Cooling plate"></div>
     <canvas></canvas>
@@ -32,14 +31,12 @@
   </div>
   <div id="status"></div>
   <div class="controls">
-    <label><span>Buoyancy</span><input id="buoyancy" type="range" min="0" max="0.005" step="0.0001" value="0.001" /><output for="buoyancy"></output></label>
-    <label><span>Viscosity</span><input id="viscosity" type="range" min="0" max="0.2" step="0.001" value="0.01" /><output for="viscosity"></output></label>
-    <label><span>Diffusivity</span><input id="diffusivity" type="range" min="0" max="0.2" step="0.001" value="0.01" /><output for="diffusivity"></output></label>
-    <label><span>Steps/frame</span><input id="substeps" type="range" min="1" max="16" step="1" value="4" /><output for="substeps"></output></label>
-    <label><span>Pressure iters</span><input id="iterations" type="range" min="5" max="100" step="1" value="30" /><output for="iterations"></output></label>
+    <label><span>Rayleigh</span><input id="rayleigh" data-log type="range" min="3" max="9" step="0.1" value="6.5" /><output for="rayleigh"></output></label>
+    <label><span>Prandtl</span><input id="prandtl" data-log type="range" min="-1" max="2" step="0.1" value="1.5" /><output for="prandtl"></output></label>
+    <label><span>Speed</span><input id="speed" type="range" min="0.002" max="0.05" step="0.001" value="0.01" /><output for="speed"></output></label>
+    <label><span>V-cycles</span><input id="cycles" type="range" min="1" max="4" step="1" value="1" /><output for="cycles"></output></label>
     <div><button id="pause">Pause</button> <button id="reset">Reset</button></div>
   </div>
-  <div class="hint">Left-drag to add heat, right-drag (or shift-drag) to cool.</div>
   <script type="module" src="src/main.js"></script>
 </body>
 </html>
