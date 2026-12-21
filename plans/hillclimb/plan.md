@@ -22,7 +22,9 @@ Measured before the hillclimb: 2048×1024 costs about 5 ms of GPU time per step.
   - Fidelity against a reference run (the incumbent baseline solver at CFL 3, same seeds, same start state):
     - Nusselt number (heat flux through the plates) averaged over the measurement window: within 10% of reference.
     - Plume wavenumber (power-weighted mean x-wavenumber of mid-height temperature, k ≤ 64): within 10% of reference.
-    - Fine-scale temperature variance fraction (share of temperature variance at x-wavelengths shorter than 16 cells of the 4096 grid): at least 80% of reference. This guardrail makes sure that the temperature field really has 4096-grid detail, and is not an upsampled coarse field.
+    - Fine-band temperature variance share (share of temperature-row variance at x-wavenumbers k in [16, 64), wavelengths of 64–256 cells at 4096): within 25% of reference.
+      Changed at 12:41 from "variance at wavelengths shorter than 16 cells". The 4096 reference has about 1e-12 of its variance there (float rounding): thermal diffusion at these parameters erases detail below about 64 cells. See the 1.1 notebook entry.
+    - The temperature field must be stored and evolved on the 4096×2048 grid (the evaluator checks the grid size; the analysis agent checks the code).
   - Correctness: mean |divergence| after projection at most 1e-3 of the maximum speed (on the grid where velocity lives); temperature in [0, 1]; no NaN.
   - Simulation speed: simulated tank time per frame stays 0.01 (no gain from slowing the simulation).
 - Climb set: seeds 1, 2, 3 at the default parameters. Held-out set: seeds 4, 5, 6, plus Ra = 10^5.5 and Ra = 10^7.5 (seed 4).
@@ -30,3 +32,31 @@ Measured before the hillclimb: 2048×1024 costs about 5 ms of GPU time per step.
 - Documentation: standard local lab notebook and report, one entry per experiment, plus a leaderboard table. Check-ins about every 30 minutes.
 - Parallel slots: 3 implementation subagents. Timing runs share one GPU, so they run one at a time (a lock file serializes them).
 - Cost cap: none. Plateau rule: 5 analyses.
+
+## Frozen paths
+- `analysis/evaluate.py`
+- `analysis/headless_chrome.py`
+- `results/reference_fidelity.json` (written by 1.1)
+- The benchmark interface in `src/main.js`: URL parameters `width`, `seed`, `instant`, `offscreen`, `rayleigh`, `prandtl`, `speed`; `window.__sim` with `W`, `H`, `simTime`, `frameStamps`, `readFields()`; the offscreen frames-in-flight cap of 2. Candidates may change everything else, but must keep these semantics.
+
+## Measurement notes
+- The evaluator renders offscreen in headless Chrome: presenting a WebGPU canvas in headless Chrome on this GPU fails with VK_ERROR_OUT_OF_DEVICE_MEMORY. Frames in flight are capped at 2, like a swapchain, and the browser animation loop is capped at 60 Hz. The real tab also copies each frame to the Intel display GPU, so the final incumbent is confirmed in the real tab.
+- FPS comes from the simulation's own frame completion stamps.
+
+## Budget ledger
+| Item | Planned | Actual |
+|---|---|---|
+| Research and baseline (evaluator, 1.1) | 12:24–13:05 | |
+| Experiments | 13:05–15:48 | |
+| Reserve: held-out confirmation and write-up | 15:48–16:24 | |
+
+## Candidate queue
+| Rank | Candidate | Source | Hypothesis | Expected gain | Probability | Time | Status |
+|---|---|---|---|---|---|---|---|
+| 1 | One step per frame (dt = speed, CFL = speed·cells ≈ 20.5) | first principles L1 | Real speeds are 0.1–0.3 of free-fall, so 1 step per frame is accurate; cost falls 7× | 4.8 → about 30 FPS | 0.75 | 0.3 h | running as 1.3 |
+| 2 | Two steps per frame (CFL ≈ 10.2) | first principles L1 | Same, with more accuracy margin | 4.8 → about 15 FPS | 0.8 | 0.3 h | running as 1.2 |
+| 3 | Dual resolution: velocity and pressure on W/4 (1024×512), temperature on 4096 | first principles L2; literature (Ostilla-Mónico 2015) | Velocity is over-resolved about 4×; 78% of step traffic is velocity and pressure | per step 21 → about 6 ms | 0.7 | 3–5 h | running as 1.4 |
+| 4 | Column-solve and FFT kernel rewrite: coalesced columns, serial Thomas-style sweep, no twiddle array | first principles L4 | Kernels run about 3× above their bandwidth floor | 1.5–2.5× per solve | 0.8 | 2–5 h | running as 1.5 |
+| 5 | Explicit fine-grid temperature diffusion (RKL super-time-stepping) fused with temperature advection | first principles L3 | Replaces the 4096 temperature FFT solve (4–6 ms) with about 0.6 ms | 1.5–2.5× on top of 1 + 3 | 0.7 | 2 h | running as 1.6 |
+| 6 | Combination of the winners (1 + 3 + 5, then 4) | plan | Gains multiply | target 60 FPS | 0.6 | 1 h | queued |
+| 7 | f16 storage for temperature and advection velocity | literature | Bandwidth-bound kernels | 1.1–1.3× | 0.5 | 3 h | queued |
