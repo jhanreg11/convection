@@ -29,6 +29,7 @@ struct Solve {
 
 @group(0) @binding(20) var<uniform> S: Solve;
 @group(0) @binding(25) var<storage, read_write> spec: array<vec2f>;
+@group(0) @binding(26) var<storage, read> twiddleTable: array<vec2f>;
 
 fn at(x: i32, y: i32, w: u32, h: u32) -> u32 {
   let wi = i32(w);
@@ -51,14 +52,19 @@ fn sampleVel(q: vec2f) -> vec2f {
   return mix(a0, a1, t.y);
 }
 
+// Catmull-Rom: bilinear sampling here would smear thin plumes a little on every step.
 fn sampleTemp(q: vec2f) -> f32 {
   let b = floor(q);
   let t = q - b;
-  let x = i32(b.x);
-  let y = i32(b.y);
-  let a0 = mix(temp[at(x, y, P.w, P.h)], temp[at(x + 1, y, P.w, P.h)], t.x);
-  let a1 = mix(temp[at(x, y + 1, P.w, P.h)], temp[at(x + 1, y + 1, P.w, P.h)], t.x);
-  return mix(a0, a1, t.y);
+  let wx = array<f32, 4>(t.x * (-0.5 + t.x * (1.0 - 0.5 * t.x)), 1.0 + t.x * t.x * (1.5 * t.x - 2.5), t.x * (0.5 + t.x * (2.0 - 1.5 * t.x)), t.x * t.x * (0.5 * t.x - 0.5));
+  let wy = array<f32, 4>(t.y * (-0.5 + t.y * (1.0 - 0.5 * t.y)), 1.0 + t.y * t.y * (1.5 * t.y - 2.5), t.y * (0.5 + t.y * (2.0 - 1.5 * t.y)), t.y * t.y * (0.5 * t.y - 0.5));
+  var sum = 0.0;
+  for (var j = 0; j < 4; j++) {
+    for (var i = 0; i < 4; i++) {
+      sum += wx[i] * wy[j] * temp[at(i32(b.x) + i - 1, i32(b.y) + j - 1, P.w, P.h)];
+    }
+  }
+  return sum;
 }
 
 @compute @workgroup_size(16, 16)
@@ -133,7 +139,7 @@ fn introFill(@builtin(global_invocation_id) g: vec3u) {
   var wave = 0.0;
   var flowX = 0.0;
   for (var j = 0u; j < 5u; j++) {
-    let k = 2.0 * pi * f32(j + 2u) / f32(P.w);
+    let k = 2.0 * pi * f32(4u * j + 9u) / f32(P.w);
     let a = k * x + P.phases[j / 4u][j % 4u];
     wave += sin(a);
     flowX += cos(a) / k;
@@ -152,12 +158,11 @@ const KIND_PRESSURE = 0u;
 const KIND_TEMPERATURE = 1u;
 const KIND_VELOCITY = 2u;
 
-// Grid width, set at pipeline creation; workgroup memory is 12 * LINE bytes for the FFT and 10 * LINE for the column solve.
+// Grid width, set at pipeline creation; workgroup memory is 8 * LINE bytes for the FFT.
 override LINE: u32 = 1024u;
 var<workgroup> fftLine: array<vec2f, LINE>;
-var<workgroup> twiddle: array<vec2f, LINE / 2u>;
 
-// One workgroup per row: radix-2 FFT along x in workgroup memory. Velocity goes through as one complex field u + iv.
+// One workgroup per row: radix-4 FFT along x in workgroup memory (one radix-2 stage first when log2 W is odd). Velocity goes through as one complex field u + iv.
 @compute @workgroup_size(256)
 fn fftRows(@builtin(workgroup_id) wid: vec3u, @builtin(local_invocation_index) li: u32) {
   let kind = S.baseKind + wid.y;
@@ -177,22 +182,44 @@ fn fftRows(@builtin(workgroup_id) wid: vec3u, @builtin(local_invocation_index) l
       v = vec2f(rhsX[i], rhsY[i]);
     }
     fftLine[reverseBits(e) >> shift] = v;
-    if (e < n / 2u) {
-      let a = -6.28318531 * f32(e) / f32(n);
-      twiddle[e] = vec2f(cos(a), sin(a));
-    }
   }
   workgroupBarrier();
-  for (var len = 2u; len <= n; len *= 2u) {
-    let span = len / 2u;
+  var span = 1u;
+  if ((countTrailingZeros(n) & 1u) == 1u) {
     for (var b = li; b < n / 2u; b += 256u) {
-      let i0 = (b / span) * len + b % span;
-      let t = twiddle[(b % span) * (n / len)];
-      let q = fftLine[i0 + span];
-      let v = vec2f(q.x * t.x - q.y * t.y, q.x * t.y + q.y * t.x);
-      let u = fftLine[i0];
-      fftLine[i0] = u + v;
-      fftLine[i0 + span] = u - v;
+      let u = fftLine[2u * b];
+      let q = fftLine[2u * b + 1u];
+      fftLine[2u * b] = u + q;
+      fftLine[2u * b + 1u] = u - q;
+    }
+    workgroupBarrier();
+    span = 2u;
+  }
+  for (; span * 4u <= n; span *= 4u) {
+    for (var b = li; b < n / 4u; b += 256u) {
+      let i = b % span;
+      let i0 = (b / span) * span * 4u + i;
+      let ta = twiddleTable[i * (n / (2u * span))];
+      let tb = twiddleTable[i * (n / (4u * span))];
+      let wa = vec2f(ta.x, -ta.y);
+      let wb = vec2f(tb.x, -tb.y);
+      let wc = vec2f(wb.y, -wb.x);
+      let p1 = fftLine[i0 + span];
+      let p3 = fftLine[i0 + 3u * span];
+      let q1 = vec2f(p1.x * wa.x - p1.y * wa.y, p1.x * wa.y + p1.y * wa.x);
+      let q3 = vec2f(p3.x * wa.x - p3.y * wa.y, p3.x * wa.y + p3.y * wa.x);
+      let p0 = fftLine[i0];
+      let p2 = fftLine[i0 + 2u * span];
+      let a0 = p0 + q1;
+      let a1 = p0 - q1;
+      let a2 = p2 + q3;
+      let a3 = p2 - q3;
+      let r2 = vec2f(a2.x * wb.x - a2.y * wb.y, a2.x * wb.y + a2.y * wb.x);
+      let r3 = vec2f(a3.x * wc.x - a3.y * wc.y, a3.x * wc.y + a3.y * wc.x);
+      fftLine[i0] = a0 + r2;
+      fftLine[i0 + 2u * span] = a0 - r2;
+      fftLine[i0 + span] = a1 + r3;
+      fftLine[i0 + 3u * span] = a1 - r3;
     }
     workgroupBarrier();
   }
@@ -202,97 +229,87 @@ fn fftRows(@builtin(workgroup_id) wid: vec3u, @builtin(local_invocation_index) l
   }
 }
 
-var<workgroup> pa: array<f32, LINE / 2u>;
-var<workgroup> pb: array<f32, LINE / 2u>;
-var<workgroup> pc: array<f32, LINE / 2u>;
-var<workgroup> pd: array<vec2f, LINE / 2u>;
+const ROWS_PER_BLOCK = 8u;
 
-// One workgroup per x-frequency: exact tridiagonal solve along y by parallel cyclic reduction (up to 8 rows per thread).
-@compute @workgroup_size(256)
-fn solveColumns(@builtin(workgroup_id) wid: vec3u, @builtin(local_invocation_index) li: u32) {
-  let kind = S.baseKind + wid.y;
-  let k = wid.x;
+// One thread per x-frequency: exact tridiagonal solve along y by the Thomas algorithm.
+// The modified upper diagonal is stored in rhsT (temperature) or rhsX, which are free after fftRows.
+@compute @workgroup_size(64)
+fn solveColumns(@builtin(global_invocation_id) g: vec3u) {
+  let kind = S.baseKind + g.y;
+  let k = g.x;
   // Real fields only need k <= W/2; the rest of the spectrum is the conjugate mirror.
-  if (kind != KIND_VELOCITY && k > S.w / 2u) { return; }
+  if (k >= S.w || (kind != KIND_VELOCITY && k > S.w / 2u)) { return; }
   let n = S.h;
+  let w = S.w;
   let c0 = S.coef[kind].x;
   let c1 = S.coef[kind].y;
-  let base = select(0u, S.w * S.h, kind == KIND_VELOCITY);
-  let s = sin(3.14159265 * f32(k) / f32(S.w));
-  let eig = -4.0 * s * s;
-  for (var j = li; j < n; j += 256u) {
-    let edge = j == 0u || j == n - 1u;
-    var a = select(0.0, -c1, j > 0u);
-    var c = select(0.0, -c1, j < n - 1u);
-    var b = c0 - c1 * eig + c1 * select(2.0, 1.0, edge);
-    var d = spec[base + j * S.w + k];
-    // Plates are fixed-value rows; pressure is Neumann everywhere, so its mean (k = 0) is pinned at row 0.
-    if ((edge && kind != KIND_PRESSURE) || (kind == KIND_PRESSURE && k == 0u && j == 0u)) {
-      a = 0.0;
-      b = 1.0;
-      c = 0.0;
-      if (kind == KIND_PRESSURE) { d = vec2f(0.0); }
-    }
-    pa[j] = a;
-    pb[j] = b;
-    pc[j] = c;
-    pd[j] = d;
-  }
-  workgroupBarrier();
-  for (var dist = 1u; dist < n; dist *= 2u) {
-    var na: array<f32, 8>;
-    var nb: array<f32, 8>;
-    var nc: array<f32, 8>;
-    var nd: array<vec2f, 8>;
-    for (var r = 0u; r < 8u; r++) {
-      let j = li + r * 256u;
-      if (j >= n) { break; }
-      na[r] = 0.0;
-      nb[r] = pb[j];
-      nc[r] = 0.0;
-      nd[r] = pd[j];
-      if (j >= dist) {
-        let k1 = pa[j] / pb[j - dist];
-        na[r] = -pa[j - dist] * k1;
-        nb[r] -= pc[j - dist] * k1;
-        nd[r] -= pd[j - dist] * k1;
+  let base = select(0u, w * n, kind == KIND_VELOCITY);
+  let s = sin(3.14159265 * f32(k) / f32(w));
+  let bulk = c0 - c1 * (-4.0 * s * s) + 2.0 * c1;
+  var upper = 0.0;
+  var carry = vec2f(0.0);
+  for (var j0 = 0u; j0 < n; j0 += ROWS_PER_BLOCK) {
+    var rhs: array<vec2f, ROWS_PER_BLOCK>;
+    for (var r = 0u; r < ROWS_PER_BLOCK; r++) { rhs[r] = spec[base + (j0 + r) * w + k]; }
+    for (var r = 0u; r < ROWS_PER_BLOCK; r++) {
+      let j = j0 + r;
+      let edge = j == 0u || j == n - 1u;
+      var a = select(0.0, -c1, j > 0u);
+      var c = select(0.0, -c1, j < n - 1u);
+      var b = select(bulk, bulk - c1, edge);
+      var d = rhs[r];
+      // Plates are fixed-value rows; pressure is Neumann everywhere, so its mean (k = 0) is pinned at row 0.
+      if ((edge && kind != KIND_PRESSURE) || (kind == KIND_PRESSURE && k == 0u && j == 0u)) {
+        a = 0.0;
+        b = 1.0;
+        c = 0.0;
+        if (kind == KIND_PRESSURE) { d = vec2f(0.0); }
       }
-      if (j + dist < n) {
-        let k2 = pc[j] / pb[j + dist];
-        nc[r] = -pc[j + dist] * k2;
-        nb[r] -= pa[j + dist] * k2;
-        nd[r] -= pd[j + dist] * k2;
+      let inverseDenominator = 1.0 / (b - a * upper);
+      upper = c * inverseDenominator;
+      carry = (d - a * carry) * inverseDenominator;
+      spec[base + j * w + k] = carry;
+      if (kind == KIND_TEMPERATURE) { rhsT[j * w + k] = upper; } else { rhsX[j * w + k] = upper; }
+    }
+  }
+  // Back substitution; pressure writes its gradient instead, packed as gx + i*gy (both real fields), at k and its mirror W - k.
+  let sx = sin(6.28318531 * f32(k) / f32(w));
+  var next = vec2f(0.0);
+  var afterNext = vec2f(0.0);
+  for (var j1 = n; j1 > 0u; j1 -= ROWS_PER_BLOCK) {
+    let j0 = j1 - ROWS_PER_BLOCK;
+    var rhs: array<vec2f, ROWS_PER_BLOCK>;
+    var coefficient: array<f32, ROWS_PER_BLOCK>;
+    for (var r = 0u; r < ROWS_PER_BLOCK; r++) {
+      rhs[r] = spec[base + (j0 + r) * w + k];
+      if (kind == KIND_TEMPERATURE) { coefficient[r] = rhsT[(j0 + r) * w + k]; } else { coefficient[r] = rhsX[(j0 + r) * w + k]; }
+    }
+    for (var q = 0u; q < ROWS_PER_BLOCK; q++) {
+      let r = ROWS_PER_BLOCK - 1u - q;
+      let j = j0 + r;
+      let x = rhs[r] - coefficient[r] * next;
+      if (kind != KIND_PRESSURE) {
+        spec[base + j * w + k] = x;
+      } else if (j + 1u < n) {
+        // Gradient of row j + 1, now that x at rows j, j + 1 and j + 2 is known.
+        let upperNeighbour = select(afterNext, next, j + 2u >= n);
+        let gx = vec2f(-sx * next.y, sx * next.x);
+        let gy = 0.5 * (upperNeighbour - x);
+        spec[(j + 1u) * w + k] = vec2f(gx.x - gy.y, gx.y + gy.x);
+        if (k > 0u && k < w / 2u) {
+          spec[(j + 1u) * w + w - k] = vec2f(gx.x + gy.y, gy.x - gx.y);
+        }
       }
+      afterNext = next;
+      next = x;
     }
-    workgroupBarrier();
-    for (var r = 0u; r < 8u; r++) {
-      let j = li + r * 256u;
-      if (j >= n) { break; }
-      pa[j] = na[r];
-      pb[j] = nb[r];
-      pc[j] = nc[r];
-      pd[j] = nd[r];
-    }
-    workgroupBarrier();
   }
-  if (kind != KIND_PRESSURE) {
-    for (var j = li; j < n; j += 256u) {
-      spec[base + j * S.w + k] = pd[j] / pb[j];
-    }
-    return;
-  }
-  for (var j = li; j < n; j += 256u) {
-    pd[j] /= pb[j];
-  }
-  workgroupBarrier();
-  // Pressure writes its gradient instead, packed as gx + i*gy (both real fields), at k and its mirror W - k.
-  let sx = sin(6.28318531 * f32(k) / f32(S.w));
-  for (var j = li; j < n; j += 256u) {
-    let gx = vec2f(-sx * pd[j].y, sx * pd[j].x);
-    let gy = 0.5 * (pd[min(j + 1u, n - 1u)] - pd[max(j, 1u) - 1u]);
-    spec[j * S.w + k] = vec2f(gx.x - gy.y, gx.y + gy.x);
-    if (k > 0u && k < S.w / 2u) {
-      spec[j * S.w + S.w - k] = vec2f(gx.x + gy.y, gy.x - gx.y);
+  if (kind == KIND_PRESSURE) {
+    let gx = vec2f(-sx * next.y, sx * next.x);
+    let gy = 0.5 * (afterNext - next);
+    spec[k] = vec2f(gx.x - gy.y, gx.y + gy.x);
+    if (k > 0u && k < w / 2u) {
+      spec[w - k] = vec2f(gx.x + gy.y, gy.x - gx.y);
     }
   }
 }
@@ -311,22 +328,42 @@ fn ifftRows(@builtin(workgroup_id) wid: vec3u, @builtin(local_invocation_index) 
       v = spec[row + n - e] * vec2f(1.0, -1.0);
     }
     fftLine[reverseBits(e) >> shift] = v;
-    if (e < n / 2u) {
-      let a = 6.28318531 * f32(e) / f32(n);
-      twiddle[e] = vec2f(cos(a), sin(a));
-    }
   }
   workgroupBarrier();
-  for (var len = 2u; len <= n; len *= 2u) {
-    let span = len / 2u;
+  var span = 1u;
+  if ((countTrailingZeros(n) & 1u) == 1u) {
     for (var b = li; b < n / 2u; b += 256u) {
-      let i0 = (b / span) * len + b % span;
-      let t = twiddle[(b % span) * (n / len)];
-      let q = fftLine[i0 + span];
-      let v = vec2f(q.x * t.x - q.y * t.y, q.x * t.y + q.y * t.x);
-      let u = fftLine[i0];
-      fftLine[i0] = u + v;
-      fftLine[i0 + span] = u - v;
+      let u = fftLine[2u * b];
+      let q = fftLine[2u * b + 1u];
+      fftLine[2u * b] = u + q;
+      fftLine[2u * b + 1u] = u - q;
+    }
+    workgroupBarrier();
+    span = 2u;
+  }
+  for (; span * 4u <= n; span *= 4u) {
+    for (var b = li; b < n / 4u; b += 256u) {
+      let i = b % span;
+      let i0 = (b / span) * span * 4u + i;
+      let wa = twiddleTable[i * (n / (2u * span))];
+      let wb = twiddleTable[i * (n / (4u * span))];
+      let wc = vec2f(-wb.y, wb.x);
+      let p1 = fftLine[i0 + span];
+      let p3 = fftLine[i0 + 3u * span];
+      let q1 = vec2f(p1.x * wa.x - p1.y * wa.y, p1.x * wa.y + p1.y * wa.x);
+      let q3 = vec2f(p3.x * wa.x - p3.y * wa.y, p3.x * wa.y + p3.y * wa.x);
+      let p0 = fftLine[i0];
+      let p2 = fftLine[i0 + 2u * span];
+      let a0 = p0 + q1;
+      let a1 = p0 - q1;
+      let a2 = p2 + q3;
+      let a3 = p2 - q3;
+      let r2 = vec2f(a2.x * wb.x - a2.y * wb.y, a2.x * wb.y + a2.y * wb.x);
+      let r3 = vec2f(a3.x * wc.x - a3.y * wc.y, a3.x * wc.y + a3.y * wc.x);
+      fftLine[i0] = a0 + r2;
+      fftLine[i0 + 2u * span] = a0 - r2;
+      fftLine[i0 + span] = a1 + r3;
+      fftLine[i0 + 3u * span] = a1 - r3;
     }
     workgroupBarrier();
   }

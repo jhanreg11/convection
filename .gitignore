@@ -1,7 +1,0 @@
-node_modules/
-.DS_Store
-/notebook*.html
-/report*.html
-.env
-results/**/raw/
-/.gpu_benchmark.lock

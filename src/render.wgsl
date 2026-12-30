@@ -12,10 +12,25 @@ fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4f {
   return vec4f(p * 2.0 - 1.0, 0.0, 1.0);
 }
 
+// Grid cells per canvas pixel, set at pipeline creation.
+override SCALE: f32 = 1.0;
+
 @fragment
 fn fs(@builtin(position) pos: vec4f) -> @location(0) vec4f {
-  let x = min(u32(pos.x), P.w - 1u);
-  let y = P.h - 1u - min(u32(pos.y), P.h - 1u);
-  let t = clamp(temp[y * P.w + x], 0.0, 1.0);
-  return vec4f(vec3f(1.0 - t), 1.0);
+  let size = vec2f(f32(P.w), f32(P.h));
+  let height = 1.0 - pos.y * SCALE / size.y;
+  let qx = pos.x * SCALE - 0.5 + size.x;
+  let x0 = u32(qx) % P.w;
+  let x1 = (x0 + 1u) % P.w;
+  var color = vec3f(0.0);
+  // Red, green and blue read slightly different heights, which leaves thin color fringes on the edges.
+  for (var c = 0u; c < 3u; c++) {
+    let h = height + 0.005 * (1.0 - f32(c));
+    let qy = clamp(h * size.y - 0.5, 0.0, size.y - 1.0);
+    let y0 = u32(qy);
+    let y1 = min(y0 + 1u, P.h - 1u);
+    let t = mix(mix(temp[y0 * P.w + x0], temp[y0 * P.w + x1], fract(qx)), mix(temp[y1 * P.w + x0], temp[y1 * P.w + x1], fract(qx)), fract(qy));
+    color[c] = 1.0 - t;
+  }
+  return vec4f(color, 1.0);
 }

@@ -6,37 +6,105 @@
   <title>2D Convection — WebGPU</title>
   <style>
     :root { color-scheme: dark; }
-    body { margin: 0; background: #0b0b0f; color: #ddd; font: 14px/1.4 system-ui, sans-serif; display: flex; flex-direction: column; align-items: center; gap: 12px; padding: 20px; }
-    h1 { font-size: 16px; font-weight: 600; margin: 0; }
-    .tank { width: min(96vw, 1200px); }
-    .plate { height: 10px; border-radius: 3px; }
-    .cold { background: linear-gradient(90deg, #1e3a8a, #60a5fa, #1e3a8a); }
-    .hot { background: linear-gradient(90deg, #7f1d1d, #f97316, #7f1d1d); }
-    canvas { display: block; width: 100%; aspect-ratio: 2 / 1; }
-    .controls { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 8px 20px; width: min(96vw, 1200px); }
-    label { display: flex; align-items: center; gap: 8px; }
-    label span { width: 90px; color: #aaa; }
-    input[type=range] { flex: 1; }
-    output { width: 52px; text-align: right; font-variant-numeric: tabular-nums; }
-    button { background: #222; color: #ddd; border: 1px solid #444; border-radius: 4px; padding: 6px 14px; cursor: pointer; }
-    #status { color: #f87171; }
+    body { margin: 0; background: #0b0b0f; font: 14px/1.4 system-ui, sans-serif; overflow: hidden; }
+    canvas { display: block; width: 100vw; height: 100vh; object-fit: cover; }
+    #fps { position: fixed; top: 20px; right: 60px; color: #6ff0c8; font-size: 16px; font-weight: 600; line-height: 1; font-variant-numeric: tabular-nums; text-shadow: 0 0 2px #000, 0 0 3px #000, 0 1px 6px #000; }
+    #status { position: fixed; top: 16px; left: 20px; max-width: 60vw; color: #f87171; }
+    button { width: 32px; height: 32px; padding: 0; border: 1px solid #6ff0c8; border-radius: 50%; background: #0b0b0fcc; color: #6ff0c8; font: 600 17px/1 system-ui, sans-serif; cursor: pointer; }
+    #help-button { position: fixed; top: 12px; right: 16px; }
+    dialog { --bg: #15151b; --loop: #25252e; --hot: #d9443a; --cold: #2f7fd6; width: min(680px, 92vw); max-height: 88vh; box-sizing: border-box; padding: 24px 28px; border: 1px solid #444; border-radius: 10px; background: var(--bg); color: #eee; font-size: 16px; line-height: 1.5; }
+    dialog::backdrop { background: #000a; }
+    dialog form { position: sticky; top: 0; height: 0; text-align: right; }
+    dialog h2 { margin: 0 0 8px; font-size: 22px; }
+    dialog h3 { margin: 20px 0 8px; font-size: 18px; }
+    dialog svg { display: block; width: 100%; max-width: 560px; height: auto; margin: 20px auto; }
+    dialog text { font: 15px system-ui, sans-serif; fill: currentColor; text-anchor: middle; }
+    .equations span { display: block; margin: 2px 0 10px; font-family: Georgia, serif; }
+    dialog .t, dialog .b { font-weight: 700; }
   </style>
 </head>
 <body>
-  <h1>Rayleigh–Bénard convection <span id="fps" style="color:#888;font-weight:400"></span></h1>
-  <div class="tank">
-    <div class="plate cold" title="Cooling plate"></div>
-    <canvas></canvas>
-    <div class="plate hot" title="Heating plate"></div>
-  </div>
+  <canvas></canvas>
+  <div id="fps"></div>
   <div id="status"></div>
-  <div id="gpu" style="color:#888;font-size:12px;font-variant-numeric:tabular-nums"></div>
-  <div class="controls">
-    <label><span>Rayleigh</span><input id="rayleigh" data-log type="range" min="3" max="9" step="0.1" value="6.5" /><output for="rayleigh"></output></label>
-    <label><span>Prandtl</span><input id="prandtl" data-log type="range" min="-1" max="2" step="0.1" value="1.5" /><output for="prandtl"></output></label>
-    <label><span>Speed</span><input id="speed" type="range" min="0.002" max="0.05" step="0.001" value="0.01" /><output for="speed"></output></label>
-    <div><button id="pause">Pause</button> <button id="reset">Reset</button></div>
-  </div>
+  <button id="help-button" aria-label="How this works" onclick="document.getElementById('help').showModal()">?</button>
+  <dialog id="help" closedby="any">
+    <form method="dialog"><button aria-label="Close">×</button></form>
+    <h2>Convection</h2>
+    <p>A tank of incompressible liquid is heated from below and cooled from above. Black is hot, white is cold.</p>
+    <h3>How?</h3>
+    <p>We track a grid of cells. At each cell we store:</p>
+    <ul>
+      <li>Heat</li>
+      <li>Velocity (x, y)</li>
+    </ul>
+    <p>At every time step we simulate:</p>
+    <ul>
+      <li><b>Advection:</b> heat and velocity moving throughout the grid</li>
+      <li><b>Diffusion:</b> heat spreading across cells</li>
+      <li><b>Pressure:</b> ensuring that no cell compresses more than a single unit of liquid into its space</li>
+    </ul>
+    <h3>Single Frame Compute Steps</h3>
+    <svg viewBox="0 118 680 646" role="img" aria-label="Flow of one frame: advect drafts temperature and velocity, temperature and velocity are each solved, pressure then corrects velocity, and the final temperature is drawn"><defs><marker id="arrow" viewBox="0 0 8 8" refX="6" refY="4" markerWidth="5" markerHeight="5" orient="auto"><path d="M0 0L8 4L0 8z" fill="context-stroke"/></marker></defs>
+    <rect x="8" y="194" width="664" height="472" rx="6" fill="var(--loop)"/>
+    <rect x="55" y="214" width="270" height="34" rx="17" fill="var(--hot)"/><text x="190" y="236" class="b" style=fill:#fff>Initial Temperature</text>
+    <rect x="355" y="214" width="270" height="34" rx="17" fill="var(--cold)"/><text x="490" y="236" class="b" style=fill:#fff>Initial Velocity (x, y)</text>
+    <path d="M190 248V268" fill="none" stroke="var(--hot)" stroke-width="2.5" marker-end="url(#arrow)"/>
+    <path d="M490 248V268" fill="none" stroke="var(--cold)" stroke-width="2.5" marker-end="url(#arrow)"/>
+    <rect x="55" y="272" width="570" height="66" rx="4" fill="var(--bg)" stroke="currentColor" stroke-width="2"/>
+    <text x="340.0" y="297" class="t">advect</text>
+    <text x="340.0" y="319">carries heat and motion along, adds the buoyancy push</text>
+    <path d="M190 338V360" fill="none" stroke="var(--hot)" stroke-width="2.5" marker-end="url(#arrow)"/>
+    <path d="M490 338V360" fill="none" stroke="var(--cold)" stroke-width="2.5" marker-end="url(#arrow)"/>
+    <rect x="55" y="364" width="270" height="34" rx="17" fill="var(--bg)" stroke="var(--hot)" stroke-width="2" stroke-dasharray="6 4"/><text x="190" y="386" class="b">Draft Temperature</text>
+    <rect x="355" y="364" width="270" height="34" rx="17" fill="var(--bg)" stroke="var(--cold)" stroke-width="2" stroke-dasharray="6 4"/><text x="490" y="386" class="b">Draft Velocity (x, y)</text>
+    <path d="M190 398V418" fill="none" stroke="var(--hot)" stroke-width="2.5" marker-end="url(#arrow)"/>
+    <path d="M490 398V418" fill="none" stroke="var(--cold)" stroke-width="2.5" marker-end="url(#arrow)"/>
+    <rect x="55" y="422" width="270" height="42" rx="4" fill="var(--bg)" stroke="var(--hot)" stroke-width="2"/>
+    <text x="190.0" y="447" class="t">Solve temperature</text>
+    <rect x="355" y="422" width="270" height="42" rx="4" fill="var(--bg)" stroke="var(--cold)" stroke-width="2"/>
+    <text x="490.0" y="447" class="t">Solve velocity</text>
+    <path d="M190 464V484" fill="none" stroke="var(--hot)" stroke-width="2.5" marker-end="url(#arrow)"/>
+    <path d="M490 464V484" fill="none" stroke="var(--cold)" stroke-width="2.5" marker-end="url(#arrow)"/>
+    <rect x="55" y="488" width="270" height="34" rx="17" fill="var(--hot)"/><text x="190" y="510" class="b" style=fill:#fff>Final Temperature</text>
+    <rect x="355" y="488" width="270" height="34" rx="17" fill="var(--bg)" stroke="var(--cold)" stroke-width="2" stroke-dasharray="6 4"/><text x="490" y="510" class="b">Unbalanced Velocity (x, y)</text>
+    <path d="M490 522V542" fill="none" stroke="var(--cold)" stroke-width="2.5" marker-end="url(#arrow)"/>
+    <rect x="355" y="546" width="270" height="42" rx="4" fill="var(--bg)" stroke="currentColor" stroke-width="2"/>
+    <text x="490.0" y="571" class="t">Solve pressure</text>
+    <path d="M490 588V608" fill="none" stroke="var(--cold)" stroke-width="2.5" marker-end="url(#arrow)"/>
+    <rect x="355" y="612" width="270" height="34" rx="17" fill="var(--cold)"/><text x="490" y="634" class="b" style=fill:#fff>Final Velocity (x, y)</text>
+    <path d="M55 505H28V231H51" fill="none" stroke="var(--hot)" stroke-width="2.5" marker-end="url(#arrow)"/>
+    <path d="M625 629H652V231H629" fill="none" stroke="var(--cold)" stroke-width="2.5" marker-end="url(#arrow)"/>
+    <rect x="205" y="124" width="270" height="42" rx="4" fill="var(--bg)" stroke="currentColor" stroke-width="2"/>
+    <text x="340" y="150" class="t">Request Frame</text>
+    <path d="M340 166V190" fill="none" stroke="currentColor" stroke-width="2.5" marker-end="url(#arrow)"/>
+    <path d="M190 522V692H340V712" fill="none" stroke="var(--hot)" stroke-width="2.5" marker-end="url(#arrow)"/>
+    <rect x="205" y="716" width="270" height="42" rx="4" fill="var(--bg)" stroke="currentColor" stroke-width="2"/>
+    <text x="340" y="742" class="t">Render</text></svg>
+    <h2>The solver</h2>
+    <p>Advection gives us a draft temperature and velocity. We must then ensure that both obey physical laws, which can be represented as linear relationships between neighboring cells (simplified):</p>
+    <ul class="equations">
+      <li><b>Temperature diffusion:</b> heat must spread to neighboring cells. <span>T = (draft temperature + neighbors) / 5</span></li>
+      <li><b>Viscosity:</b> friction between neighboring cells must even out their velocities. <span>V = (draft velocity + neighbors) / 5</span></li>
+      <li><b>Pressure:</b> no cell can contain more or less than one unit of liquid. <span>P = (neighbors − draft outflow) / 4</span></li>
+    </ul>
+    <p>These linear relationships lead to a many-dimensional linear system for each law. To solve this system we:</p>
+    <ol>
+      <li><b>Decompose</b> it into frequency space using a Fourier transform. We only transform the x dimension (sideways).</li>
+      <li><b>Solve</b> it in frequency space. This is a much simpler system of equations, since each frequency is independent of the others.</li>
+      <li><b>Recompose</b> it back into its original basis using an inverse Fourier transform.</li>
+    </ol>
+    <svg viewBox="0 0 640 282" role="img" aria-label="A grid of cells linked in every direction is decomposed into separate vertical columns, one per frequency, which are solved and recomposed into the final grid. Below each, A x = b: one large linked matrix, then small independent blocks, then the original matrix with x known">
+      <g stroke="currentColor" stroke-width="2" fill="currentColor"><path d="M30 60H114M30 88H114M30 116H114M30 144H114M30 60V144M58 60V144M86 60V144M114 60V144"/><circle cx="30" cy="60" r="5"/><circle cx="58" cy="60" r="5"/><circle cx="86" cy="60" r="5"/><circle cx="114" cy="60" r="5"/><circle cx="30" cy="88" r="5"/><circle cx="58" cy="88" r="5"/><circle cx="86" cy="88" r="5"/><circle cx="114" cy="88" r="5"/><circle cx="30" cy="116" r="5"/><circle cx="58" cy="116" r="5"/><circle cx="86" cy="116" r="5"/><circle cx="114" cy="116" r="5"/><circle cx="30" cy="144" r="5"/><circle cx="58" cy="144" r="5"/><circle cx="86" cy="144" r="5"/><circle cx="114" cy="144" r="5"/><path d="M526 60H610M526 88H610M526 116H610M526 144H610M526 60V144M554 60V144M582 60V144M610 60V144"/><circle cx="526" cy="60" r="5"/><circle cx="554" cy="60" r="5"/><circle cx="582" cy="60" r="5"/><circle cx="610" cy="60" r="5"/><circle cx="526" cy="88" r="5"/><circle cx="554" cy="88" r="5"/><circle cx="582" cy="88" r="5"/><circle cx="610" cy="88" r="5"/><circle cx="526" cy="116" r="5"/><circle cx="554" cy="116" r="5"/><circle cx="582" cy="116" r="5"/><circle cx="610" cy="116" r="5"/><circle cx="526" cy="144" r="5"/><circle cx="554" cy="144" r="5"/><circle cx="582" cy="144" r="5"/><circle cx="610" cy="144" r="5"/></g>
+      <g stroke="var(--cold)" stroke-width="2" fill="var(--cold)"><path d="M278 60V144M306 60V144M334 60V144M362 60V144"/><circle cx="278" cy="60" r="5"/><circle cx="306" cy="60" r="5"/><circle cx="334" cy="60" r="5"/><circle cx="362" cy="60" r="5"/><circle cx="278" cy="88" r="5"/><circle cx="306" cy="88" r="5"/><circle cx="334" cy="88" r="5"/><circle cx="362" cy="88" r="5"/><circle cx="278" cy="116" r="5"/><circle cx="306" cy="116" r="5"/><circle cx="334" cy="116" r="5"/><circle cx="362" cy="116" r="5"/><circle cx="278" cy="144" r="5"/><circle cx="306" cy="144" r="5"/><circle cx="334" cy="144" r="5"/><circle cx="362" cy="144" r="5"/><path d="M268 40q5.00 -12 10.00 0t10.00 0M296 40q2.50 -12 5.00 0t5.00 0t5.00 0t5.00 0M324 40q1.67 -12 3.33 0t3.33 0t3.33 0t3.33 0t3.33 0t3.33 0M352 40q1.25 -12 2.50 0t2.50 0t2.50 0t2.50 0t2.50 0t2.50 0t2.50 0t2.50 0" fill="none"/></g>
+      <g stroke="currentColor" stroke-width="2"><path d="M134 102H254" marker-end="url(#arrow)"/><path d="M382 102H502" marker-end="url(#arrow)"/></g>
+      <text class="b" x="194" y="88">1. Decompose</text><text class="b" x="320" y="18">2. Solve</text><text class="b" x="442" y="88">3. Recompose</text>
+      <text x="72" y="172">all cells linked</text><text x="320" y="172">separate frequencies</text><text x="568" y="172">final values</text>
+      <g stroke="currentColor" stroke-width="2" fill="none"><path d="M20 196h56v56h-56zM82 196h14v56h-14zM116 196h8v56h-8z"/><path d="M20 196l56 56M26 196l50 50M20 202l50 50M42 196l34 34M20 218l34 34"/></g><text x="48" y="272">A</text><text x="89" y="272">x</text><text x="89" y="229" style="font-size: 15px; font-weight: 700">?</text><text x="106" y="229">=</text><text x="120" y="272">b</text>
+      <g stroke="var(--cold)" stroke-width="2" fill="none"><path d="M268 196h56v56h-56zM330 196h14v56h-14zM364 196h8v56h-8z"/><path fill="var(--cold)" stroke="none" d="M268 196h14v14h-14zM282 210h14v14h-14zM296 224h14v14h-14zM310 238h14v14h-14z"/><path d="M330 210h14M330 224h14M330 238h14M364 210h8M364 224h8M364 238h8"/></g><text x="296" y="272">A</text><text x="337" y="272">x</text><text x="337" y="207.5" style="font-size: 12px; font-weight: 700">?</text><text x="337" y="221.5" style="font-size: 12px; font-weight: 700">?</text><text x="337" y="235.5" style="font-size: 12px; font-weight: 700">?</text><text x="337" y="249.5" style="font-size: 12px; font-weight: 700">?</text><text x="354" y="229">=</text><text x="368" y="272">b</text>
+      <g stroke="currentColor" stroke-width="2" fill="none"><path d="M516 196h56v56h-56zM578 196h14v56h-14zM612 196h8v56h-8z"/><path d="M516 196l56 56M522 196l50 50M516 202l50 50M538 196l34 34M516 218l34 34"/><path fill="var(--hot)" stroke="var(--hot)" d="M578 196h14v56h-14z"/></g><text x="544" y="272">A</text><text x="585" y="272">x</text><text x="602" y="229">=</text><text x="616" y="272">b</text>
+    </svg>
+  </dialog>
   <script type="module" src="src/main.js"></script>
 </body>
 </html>

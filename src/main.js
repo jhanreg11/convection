@@ -27,25 +27,25 @@ const device = await adapter.requestDevice({
     maxBufferSize: Math.min(adapter.limits.maxBufferSize, 256 * 2 ** 20),
   },
 });
-// The FFT needs a power-of-two width, and a whole row (12 * W bytes) must fit in workgroup memory.
-const maxW = Math.min(urlParams.has('width') ? 4096 : 2048, 2 ** Math.floor(Math.log2(workgroupBytes / 12)));
-const W = 2 ** Math.max(6, Math.floor(Math.log2(Math.min(maxW, +urlParams.get('width') || canvas.clientWidth * devicePixelRatio))));
+// The FFT needs a power-of-two width, and a whole row (8 * W bytes) must fit in workgroup memory.
+const maxW = Math.min(urlParams.has('width') ? 4096 : 2048, 2 ** Math.floor(Math.log2(workgroupBytes / 8)));
+const W = 2 ** Math.max(6, Math.floor(Math.log2(Math.min(maxW, +urlParams.get('width') || Math.max(canvas.clientWidth, 2 * canvas.clientHeight) * devicePixelRatio))));
 const H = W / 2;
 const N = W * H;
-canvas.width = W;
-canvas.height = H;
+canvas.width = Math.min(4096, device.limits.maxTextureDimension2D, Math.round(Math.max(canvas.clientWidth, 2 * canvas.clientHeight) * devicePixelRatio));
+canvas.height = Math.round(canvas.width / 2);
 const ctx = canvas.getContext('webgpu');
 const format = navigator.gpu.getPreferredCanvasFormat();
 // Headless Chrome cannot present a WebGPU canvas on this GPU, so ?offscreen renders to a texture and caps frames in flight like a swapchain.
 const offscreen = urlParams.has('offscreen');
 if (!offscreen) ctx.configure({ device, format });
-const offscreenTarget = offscreen ? device.createTexture({ size: [W, H], format, usage: GPUTextureUsage.RENDER_ATTACHMENT }) : null;
+const offscreenTarget = offscreen ? device.createTexture({ size: [canvas.width, canvas.height], format, usage: GPUTextureUsage.RENDER_ATTACHMENT }) : null;
 const framesInFlight = [];
 const frameStamps = [];
 
 const [simCode, renderCode] = await Promise.all([
-  fetch(new URL('./sim.wgsl', import.meta.url)).then((r) => r.text()),
-  fetch(new URL('./render.wgsl', import.meta.url)).then((r) => r.text()),
+  fetch(new URL('./sim.wgsl', import.meta.url), { cache: 'no-cache' }).then((r) => r.text()),
+  fetch(new URL('./render.wgsl', import.meta.url), { cache: 'no-cache' }).then((r) => r.text()),
 ]);
 
 
@@ -55,10 +55,16 @@ const paramBuf = device.createBuffer({ size: 64, usage: UNIFORM });
 const [velX, velY, temp, rhsX, rhsY, rhsT] = [...Array(6)].map(() => device.createBuffer({ size: N * 4, usage: STORAGE }));
 // Spectra: temperature or pressure in the first half, velocity in the second.
 const spec = device.createBuffer({ size: N * 16, usage: STORAGE });
+// FFT twiddle factors exp(2 pi i e / W) for e < W / 2.
+const twiddleTable = device.createBuffer({ size: W * 4, usage: STORAGE, mappedAtCreation: true });
+new Float32Array(twiddleTable.getMappedRange()).set(Array.from({ length: W / 2 }, (_, e) => [Math.cos((2 * Math.PI * e) / W), Math.sin((2 * Math.PI * e) / W)]).flat());
+twiddleTable.unmap();
 
 const storageEntry = (binding) => ({ binding, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'storage' } });
 const uniformEntry = (binding) => ({ binding, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'uniform' } });
-const simLayout = device.createBindGroupLayout({ entries: [uniformEntry(0), uniformEntry(20), ...[1, 2, 3, 5, 6, 7, 25].map(storageEntry)] });
+const simLayout = device.createBindGroupLayout({
+  entries: [uniformEntry(0), uniformEntry(20), ...[1, 2, 3, 5, 6, 7, 25].map(storageEntry), { binding: 26, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'read-only-storage' } }],
+});
 
 // Diffusion solves temperature (kind 1) and velocity (kind 2) in the same passes; pressure (kind 0) follows.
 const solves = [
@@ -79,6 +85,7 @@ for (const s of solves) {
       [7, rhsT],
       [20, s.uniform],
       [25, spec],
+      [26, twiddleTable],
     ].map(([binding, buffer]) => ({ binding, resource: { buffer } })),
   });
 }
@@ -100,7 +107,7 @@ const renderModule = device.createShaderModule({ code: renderCode });
 const renderPipeline = device.createRenderPipeline({
   layout: 'auto',
   vertex: { module: renderModule, entryPoint: 'vs' },
-  fragment: { module: renderModule, entryPoint: 'fs', targets: [{ format }] },
+  fragment: { module: renderModule, entryPoint: 'fs', targets: [{ format }], constants: { SCALE: W / canvas.width } },
 });
 const renderGroup = device.createBindGroup({
   layout: renderPipeline.getBindGroupLayout(0),
@@ -142,7 +149,6 @@ const MAX_QUERIES = 256;
 const querySet = canTime ? device.createQuerySet({ type: 'timestamp', count: MAX_QUERIES }) : null;
 const resolveBuf = canTime ? device.createBuffer({ size: MAX_QUERIES * 8, usage: GPUBufferUsage.QUERY_RESOLVE | GPUBufferUsage.COPY_SRC }) : null;
 const readBuf = canTime ? device.createBuffer({ size: MAX_QUERIES * 8, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST }) : null;
-const gpuEl = document.querySelector('#gpu');
 const gpuTotals = {};
 let gpuFrames = 0;
 let timingBusy = false;
@@ -171,28 +177,12 @@ function reset() {
 }
 reset();
 
-const controls = Object.fromEntries(
-  [...document.querySelectorAll('input[type=range]')].map((el) => {
-    const out = document.querySelector(`output[for=${el.id}]`);
-    const show = () => (out.textContent = 'log' in el.dataset ? (10 ** el.value).toPrecision(2) : el.value);
-    el.addEventListener('input', show);
-    if (urlParams.has(el.id)) el.value = urlParams.get(el.id);
-    show();
-    return [el.id, el];
-  }),
-);
-
-let paused = false;
-const pauseBtn = document.querySelector('#pause');
-pauseBtn.addEventListener('click', () => {
-  paused = !paused;
-  pauseBtn.textContent = paused ? 'Resume' : 'Pause';
-});
-document.querySelector('#reset').addEventListener('click', reset);
-
 // Physics is in tank units (height 1, free-fall time 1); each step advances CFL / (H - 1) of that time.
 const CFL = 3;
 const cells = H - 1;
+const ra = 10 ** (urlParams.get('rayleigh') ?? 10);
+const pr = 10 ** (urlParams.get('prandtl') ?? 3);
+const steps = Math.max(1, Math.round(((urlParams.get('speed') ?? 0.01) * cells) / CFL));
 const params = new ArrayBuffer(64);
 const solveParams = new ArrayBuffer(64);
 const fpsEl = document.querySelector('#fps');
@@ -200,19 +190,15 @@ let fpsFrames = 0;
 let fpsStart = performance.now();
 
 async function frame(now) {
-  const ra = 10 ** controls.rayleigh.value;
-  const pr = 10 ** controls.prandtl.value;
-  const steps = Math.max(1, Math.round((controls.speed.value * cells) / CFL));
-
   fpsFrames++;
   if (now - fpsStart >= 500) {
-    fpsEl.textContent = `${((fpsFrames * 1000) / (now - fpsStart)).toFixed(0)} FPS · ${W}×${H} · ${steps} steps/frame`;
+    fpsEl.textContent = `${((fpsFrames * 1000) / (now - fpsStart)).toFixed(0)} FPS`;
     fpsFrames = 0;
     fpsStart = now;
     if (gpuFrames) {
       const parts = Object.entries(gpuTotals).map(([name, ms]) => `${name} ${(ms / gpuFrames).toFixed(2)}`);
       const total = Object.values(gpuTotals).reduce((a, b) => a + b, 0) / gpuFrames;
-      gpuEl.textContent = `GPU ms/frame: ${parts.join(' · ')} · total ${total.toFixed(2)}`;
+      fpsEl.title = `${W}×${H} · ${steps} steps/frame · GPU ms/frame: ${parts.join(' · ')} · total ${total.toFixed(2)}`;
       for (const name in gpuTotals) delete gpuTotals[name];
       gpuFrames = 0;
     }
@@ -225,7 +211,7 @@ async function frame(now) {
   new Uint32Array(params, 0, 2).set([W, H]);
   // Ease in only (ramp = t^2), so the boundary is still moving at the end and the physics carries that motion on.
   new Float32Array(params).set(
-    [(CFL * CFL) / cells, intro * intro, (2 * intro * msPerFrame) / INTRO_MS / steps, BLUR_SIGMA, 0.015 * H, noiseSeed, ...phases],
+    [(CFL * CFL) / cells, intro * intro, (2 * intro * msPerFrame) / INTRO_MS / steps, BLUR_SIGMA, 0.01 * H, noiseSeed, ...phases],
     2,
   );
   device.queue.writeBuffer(paramBuf, 0, params);
@@ -272,7 +258,7 @@ async function frame(now) {
     pass.dispatchWorkgroups(Math.ceil(W / 16), Math.ceil(H / 16));
     introDone = intro >= 1;
   }
-  for (let step = 0; !paused && introDone && step < steps; step++) {
+  for (let step = 0; introDone && step < steps; step++) {
     simTime += CFL / cells;
     const advectPass = computePass('advect');
     advectPass.setBindGroup(0, advectGroup);
@@ -285,7 +271,7 @@ async function frame(now) {
       pass.setPipeline(fftRows);
       pass.dispatchWorkgroups(H, s.kinds);
       pass.setPipeline(solveColumns);
-      pass.dispatchWorkgroups(s.kinds === 2 ? W : W / 2 + 1, s.kinds);
+      pass.dispatchWorkgroups(Math.ceil((s.kinds === 2 ? W : W / 2 + 1) / 64), s.kinds);
       pass.setPipeline(ifftRows);
       pass.dispatchWorkgroups(H, s.kinds);
     }
