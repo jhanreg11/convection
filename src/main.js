@@ -32,7 +32,8 @@ const maxW = Math.min(urlParams.has('width') ? 4096 : 2048, 2 ** Math.floor(Math
 const W = 2 ** Math.max(6, Math.floor(Math.log2(Math.min(maxW, +urlParams.get('width') || Math.max(canvas.clientWidth, 2 * canvas.clientHeight) * devicePixelRatio))));
 const H = W / 2;
 const N = W * H;
-canvas.width = Math.min(4096, device.limits.maxTextureDimension2D, Math.round(Math.max(canvas.clientWidth, 2 * canvas.clientHeight) * devicePixelRatio));
+// Presenting pixels beyond the grid adds no detail and is slow when another GPU drives the display.
+canvas.width = Math.min(W, device.limits.maxTextureDimension2D, Math.round(Math.max(canvas.clientWidth, 2 * canvas.clientHeight) * devicePixelRatio));
 canvas.height = Math.round(canvas.width / 2);
 const ctx = canvas.getContext('webgpu');
 const format = navigator.gpu.getPreferredCanvasFormat();
@@ -66,9 +67,19 @@ const simLayout = device.createBindGroupLayout({
   entries: [uniformEntry(0), uniformEntry(20), ...[1, 2, 3, 5, 6, 7, 25].map(storageEntry), { binding: 26, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'read-only-storage' } }],
 });
 
-// Diffusion solves temperature (kind 1) and velocity (kind 2) in the same passes; pressure (kind 0) follows.
+// Physics is in tank units (height 1, free-fall time 1); each step advances CFL / (H - 1) of that time.
+const MAX_CFL = 12;
+const cells = H - 1;
+const ra = 10 ** (urlParams.get('rayleigh') ?? 10);
+const pr = 10 ** (urlParams.get('prandtl') ?? 3);
+const cellsPerFrame = (urlParams.get('speed') ?? 0.01) * cells;
+const steps = Math.max(1, Math.ceil(cellsPerFrame / MAX_CFL));
+const CFL = cellsPerFrame / steps;
+const heatDiffusion = (CFL * cells) / Math.sqrt(ra * pr);
+// Weak heat diffusion is stable as a stencil in advect; otherwise temperature (kind 1) is solved with velocity (kind 2).
+const explicitHeat = heatDiffusion < 0.1;
 const solves = [
-  { name: 'diffusion', baseKind: 1, kinds: 2 },
+  { name: 'diffusion', baseKind: explicitHeat ? 2 : 1, kinds: explicitHeat ? 1 : 2 },
   { name: 'pressure', baseKind: 0, kinds: 1 },
 ];
 for (const s of solves) {
@@ -177,12 +188,6 @@ function reset() {
 }
 reset();
 
-// Physics is in tank units (height 1, free-fall time 1); each step advances CFL / (H - 1) of that time.
-const CFL = 3;
-const cells = H - 1;
-const ra = 10 ** (urlParams.get('rayleigh') ?? 10);
-const pr = 10 ** (urlParams.get('prandtl') ?? 3);
-const steps = Math.max(1, Math.round(((urlParams.get('speed') ?? 0.01) * cells) / CFL));
 const params = new ArrayBuffer(64);
 const solveParams = new ArrayBuffer(64);
 const fpsEl = document.querySelector('#fps');
@@ -217,7 +222,7 @@ async function frame(now) {
   device.queue.writeBuffer(paramBuf, 0, params);
   const operators = [
     [0, -1],
-    [1, (CFL * cells) / Math.sqrt(ra * pr)],
+    [1, heatDiffusion],
     [1, CFL * cells * Math.sqrt(pr / ra)],
   ];
   for (const s of solves) {
@@ -226,7 +231,7 @@ async function frame(now) {
     device.queue.writeBuffer(s.uniform, 0, solveParams);
   }
 
-  const enc = device.createCommandEncoder();
+  let enc = device.createCommandEncoder();
   // Every 30th frame is split into one timestamped pass per phase; other frames use a single pass, which runs faster.
   const timed = canTime && !timingBusy && frameCount++ % 30 === 0;
   const passNames = [];
@@ -235,6 +240,18 @@ async function frame(now) {
     passNames.push(name);
     return { querySet, beginningOfPassWriteIndex: passNames.length * 2 - 2, endOfPassWriteIndex: passNames.length * 2 - 1 };
   };
+  const rpass = enc.beginRenderPass({
+    colorAttachments: [{ view: (offscreen ? offscreenTarget : ctx.getCurrentTexture()).createView(), loadOp: 'clear', storeOp: 'store', clearValue: [0, 0, 0, 1] }],
+    timestampWrites: timestampWrites('render'),
+  });
+  rpass.setPipeline(renderPipeline);
+  rpass.setBindGroup(0, renderGroup);
+  rpass.draw(3);
+  rpass.end();
+  device.queue.submit([enc.finish()]);
+  // Simulating only after the draw finishes keeps the solver from delaying the browser's compositing.
+  await device.queue.onSubmittedWorkDone();
+  enc = device.createCommandEncoder();
   let openPass = null;
   const computePass = (name) => {
     if (timed || !openPass) {
@@ -271,21 +288,13 @@ async function frame(now) {
       pass.setPipeline(fftRows);
       pass.dispatchWorkgroups(H, s.kinds);
       pass.setPipeline(solveColumns);
-      pass.dispatchWorkgroups(Math.ceil((s.kinds === 2 ? W : W / 2 + 1) / 64), s.kinds);
+      pass.dispatchWorkgroups(Math.ceil((s.baseKind ? W : W / 2 + 1) / 64), s.kinds);
       pass.setPipeline(ifftRows);
       pass.dispatchWorkgroups(H, s.kinds);
     }
   }
   openPass?.end();
 
-  const rpass = enc.beginRenderPass({
-    colorAttachments: [{ view: (offscreen ? offscreenTarget : ctx.getCurrentTexture()).createView(), loadOp: 'clear', storeOp: 'store', clearValue: [0, 0, 0, 1] }],
-    timestampWrites: timestampWrites('render'),
-  });
-  rpass.setPipeline(renderPipeline);
-  rpass.setBindGroup(0, renderGroup);
-  rpass.draw(3);
-  rpass.end();
   if (passNames.length) {
     enc.resolveQuerySet(querySet, 0, passNames.length * 2, resolveBuf, 0);
     enc.copyBufferToBuffer(resolveBuf, 0, readBuf, 0, passNames.length * 16);

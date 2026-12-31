@@ -85,7 +85,11 @@ fn advect(@builtin(global_invocation_id) g: vec3u) {
   let u = sampleVel(back) + vec2f(0.0, P.buoyancy * (temp[i] - 0.5));
   rhsX[i] = u.x;
   rhsY[i] = u.y;
-  rhsT[i] = clamp(sampleTemp(back), 0.0, 1.0);
+  var t = sampleTemp(back);
+  if (S.baseKind == KIND_VELOCITY) {
+    t += S.coef[KIND_TEMPERATURE].y * (temp[at(x - 1, y, P.w, P.h)] + temp[at(x + 1, y, P.w, P.h)] + temp[at(x, y - 1, P.w, P.h)] + temp[at(x, y + 1, P.w, P.h)] - 4.0 * temp[i]);
+  }
+  rhsT[i] = clamp(t, 0.0, 1.0);
 }
 
 fn whiteNoise(x: i32, y: i32) -> f32 {
@@ -378,6 +382,7 @@ fn ifftRows(@builtin(workgroup_id) wid: vec3u, @builtin(local_invocation_index) 
     } else {
       velX[i] = v.x;
       velY[i] = v.y;
+      if (S.baseKind == KIND_VELOCITY) { temp[i] = rhsT[i]; }
     }
   }
 }

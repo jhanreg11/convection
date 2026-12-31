@@ -45,7 +45,7 @@
       <li><b>Pressure:</b> ensuring that no cell compresses more than a single unit of liquid into its space</li>
     </ul>
     <h3>Single Frame Compute Steps</h3>
-    <svg viewBox="0 118 680 646" role="img" aria-label="Flow of one frame: advect drafts temperature and velocity, temperature and velocity are each solved, pressure then corrects velocity, and the final temperature is drawn"><defs><marker id="arrow" viewBox="0 0 8 8" refX="6" refY="4" markerWidth="5" markerHeight="5" orient="auto"><path d="M0 0L8 4L0 8z" fill="context-stroke"/></marker></defs>
+    <svg viewBox="0 118 680 646" role="img" aria-label="Flow of one frame: advect drafts temperature and velocity, heat spreads to neighboring cells, velocity is solved, pressure then corrects velocity, and the final temperature is drawn at the next frame"><defs><marker id="arrow" viewBox="0 0 8 8" refX="6" refY="4" markerWidth="5" markerHeight="5" orient="auto"><path d="M0 0L8 4L0 8z" fill="context-stroke"/></marker></defs>
     <rect x="8" y="194" width="664" height="472" rx="6" fill="var(--loop)"/>
     <rect x="55" y="214" width="270" height="34" rx="17" fill="var(--hot)"/><text x="190" y="236" class="b" style=fill:#fff>Initial Temperature</text>
     <rect x="355" y="214" width="270" height="34" rx="17" fill="var(--cold)"/><text x="490" y="236" class="b" style=fill:#fff>Initial Velocity (x, y)</text>
@@ -61,7 +61,7 @@
     <path d="M190 398V418" fill="none" stroke="var(--hot)" stroke-width="2.5" marker-end="url(#arrow)"/>
     <path d="M490 398V418" fill="none" stroke="var(--cold)" stroke-width="2.5" marker-end="url(#arrow)"/>
     <rect x="55" y="422" width="270" height="42" rx="4" fill="var(--bg)" stroke="var(--hot)" stroke-width="2"/>
-    <text x="190.0" y="447" class="t">Solve temperature</text>
+    <text x="190.0" y="447" class="t">Spread heat to neighbors</text>
     <rect x="355" y="422" width="270" height="42" rx="4" fill="var(--bg)" stroke="var(--cold)" stroke-width="2"/>
     <text x="490.0" y="447" class="t">Solve velocity</text>
     <path d="M190 464V484" fill="none" stroke="var(--hot)" stroke-width="2.5" marker-end="url(#arrow)"/>
@@ -80,15 +80,19 @@
     <path d="M340 166V190" fill="none" stroke="currentColor" stroke-width="2.5" marker-end="url(#arrow)"/>
     <path d="M190 522V692H340V712" fill="none" stroke="var(--hot)" stroke-width="2.5" marker-end="url(#arrow)"/>
     <rect x="205" y="716" width="270" height="42" rx="4" fill="var(--bg)" stroke="currentColor" stroke-width="2"/>
-    <text x="340" y="742" class="t">Render</text></svg>
+    <text x="340" y="742" class="t">Render at next frame</text></svg>
     <h2>The solver</h2>
-    <p>Advection gives us a draft temperature and velocity. We must then ensure that both obey physical laws, which can be represented as linear relationships between neighboring cells (simplified):</p>
+    <p>Advection gives us a draft temperature and velocity. We must then ensure that both obey physical laws, which can be represented as linear relationships between neighboring cells (simplified).</p>
+    <p>Heat spreads so little in one step that we can compute it directly from the previous temperatures:</p>
     <ul class="equations">
-      <li><b>Temperature diffusion:</b> heat must spread to neighboring cells. <span>T = (draft temperature + neighbors) / 5</span></li>
+      <li><b>Temperature diffusion:</b> heat must spread to neighboring cells. <span>T = draft temperature + small amount × (neighbors − 4 × previous temperature)</span></li>
+    </ul>
+    <p>In the other two laws, every cell's new value depends on its neighbors' new values:</p>
+    <ul class="equations">
       <li><b>Viscosity:</b> friction between neighboring cells must even out their velocities. <span>V = (draft velocity + neighbors) / 5</span></li>
       <li><b>Pressure:</b> no cell can contain more or less than one unit of liquid. <span>P = (neighbors − draft outflow) / 4</span></li>
     </ul>
-    <p>These linear relationships lead to a many-dimensional linear system for each law. To solve this system we:</p>
+    <p>These two relationships each lead to a many-dimensional linear system. (Temperature is solved this way too if heat diffusion is set much stronger.) To solve each system we:</p>
     <ol>
       <li><b>Decompose</b> it into frequency space using a Fourier transform. We only transform the x dimension (sideways).</li>
       <li><b>Solve</b> it in frequency space. This is a much simpler system of equations, since each frequency is independent of the others.</li>
